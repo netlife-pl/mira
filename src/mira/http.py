@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 from tenacity import (
@@ -127,9 +127,59 @@ def _retryable_response(method: str, response: httpx.Response) -> bool:
     return method.upper() in _READ_METHODS and response.status_code in _SAFE_RETRY_STATUS
 
 
+def _normalized_origin(url: str) -> str:
+    """Canonical scheme/host/effective-port key for pooling and cooldowns."""
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
+        return url
+    scheme = parsed.scheme.lower()
+    host = parsed.host.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+
+
 def _cooldown_key(origin: str, credential: str) -> str:
     digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()
-    return f"{origin}\n{digest}"
+    return f"{_normalized_origin(origin)}\n{digest}"
+
+
+_UNSUPPORTED = object()
+
+
+def _freeze_client_options(value: Any) -> Any:
+    """Return a hashable representation of HTTPX client options, or ``_UNSUPPORTED``."""
+    if isinstance(value, Mapping):
+        items: list[tuple[Any, Any]] = []
+        for key, item in value.items():
+            frozen = _freeze_client_options(item)
+            if frozen is _UNSUPPORTED:
+                return _UNSUPPORTED
+            items.append((key, frozen))
+        return ("dict", tuple(sorted(items, key=lambda pair: repr(pair[0]))))
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            frozen = _freeze_client_options(item)
+            if frozen is _UNSUPPORTED:
+                return _UNSUPPORTED
+            items.append(frozen)
+        return ("sequence", tuple(items))
+    if isinstance(value, (set, frozenset)):
+        items = []
+        for item in value:
+            frozen = _freeze_client_options(item)
+            if frozen is _UNSUPPORTED:
+                return _UNSUPPORTED
+            items.append(frozen)
+        return ("set", tuple(sorted(items, key=repr)))
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return _UNSUPPORTED
 
 
 @dataclass
@@ -177,7 +227,9 @@ class HttpService:
         state = self._cooldowns.setdefault(key, _EndpointCooldown())
         state.not_before = max(state.not_before, asyncio.get_running_loop().time() + seconds)
 
-    async def _wait_for_cooldown(self, key: str, deadline: float) -> None:
+    async def _wait_for_cooldown(
+        self, key: str, deadline: float, *, attempts: int, url: str
+    ) -> None:
         while True:
             state = self._cooldowns.get(key)
             if state is None:
@@ -186,7 +238,9 @@ class HttpService:
             if remaining <= 0:
                 return
             if remaining > deadline - asyncio.get_running_loop().time():
-                raise HttpRequestError("overall deadline exceeded before shared cooldown", 1)
+                raise HttpRequestError(
+                    "overall deadline exceeded before shared cooldown", attempts, url=url
+                )
             await self._sleep(remaining)
 
     async def aclose(self) -> None:
@@ -195,8 +249,12 @@ class HttpService:
         self._closed = True
         clients = list(self._clients.values())
         self._clients.clear()
-        for client in clients:
-            await client.aclose()
+        results = await asyncio.gather(
+            *(client.aclose() for client in clients), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def request(
         self,
@@ -224,46 +282,72 @@ class HttpService:
         loop = asyncio.get_running_loop()
         started = loop.time()
         deadline = started + policy.deadline_seconds
-        split = urlsplit(url)
-        origin = f"{split.scheme}://{split.netloc}"
+        origin = _normalized_origin(url)
         cooldown_key = self._cooldown_key(origin, credential)
         request_headers = dict(headers or {})
+        attempts = 0
 
-        async def send_once() -> httpx.Response:
-            await self._wait_for_cooldown(cooldown_key, deadline)
-            # Client construction options are part of the cache key so a
-            # redirect-following client can never serve an ordinary request.
-            client_key = (cooldown_key, tuple(sorted((client_kwargs or {}).items())))
-            client = self._clients.get(client_key)
-            if client is None:
-                client = self._client_factory(**(client_kwargs or {}))
-                self._clients[client_key] = client
-            kwargs: dict[str, Any] = {"headers": request_headers}
-            if content is not None:
-                kwargs["content"] = content
-            if data is not None:
-                kwargs["data"] = data
-            if json is not None:
-                kwargs["json"] = json
-            if params is not None:
-                kwargs["params"] = params
-            if follow_redirects is not None:
-                kwargs["follow_redirects"] = follow_redirects
-            if timeout is not None:
-                kwargs["timeout"] = timeout
-            return await client.request(method, url, **kwargs)
-
-        def should_retry(result: httpx.Response) -> bool:
-            if not _retryable_response(method, result):
-                return False
-            delay = parse_retry_after(result.headers.get("retry-after"), now=datetime.now(UTC))
+        def publish_cooldown(response: httpx.Response, attempt: int) -> None:
+            if not _retryable_response(method, response):
+                return
+            if _normalized_origin(str(response.url)) != origin:
+                return
+            delay = parse_retry_after(
+                response.headers.get("retry-after"), now=datetime.now(UTC)
+            )
             if delay is None:
-                delay = policy.delay_for(retry_state.attempt_number)
+                delay = policy.delay_for(attempt)
             # A far-future Retry-After is honored only up to this request's
             # budget; publishing it unbounded would wedge every sibling job.
             delay = min(delay, max(0.0, deadline - loop.time()))
             self._record_cooldown(cooldown_key, delay)
-            return True
+
+        async def send_once() -> httpx.Response:
+            await self._wait_for_cooldown(cooldown_key, deadline, attempts=attempts, url=url)
+            # Client construction options are part of the cache key so a
+            # redirect-following client can never serve an ordinary request.
+            # Unsupported option values cannot be keyed; use a fresh client
+            # rather than guessing at equality.
+            options_key = _freeze_client_options(client_kwargs or {})
+            client: httpx.AsyncClient | None
+            if options_key is _UNSUPPORTED:
+                client = self._client_factory(**(client_kwargs or {}))
+            else:
+                client_key = (cooldown_key, options_key)
+                client = self._clients.get(client_key)
+                if client is None:
+                    client = self._client_factory(**(client_kwargs or {}))
+                    self._clients[client_key] = client
+            request_kwargs: dict[str, Any] = {"headers": request_headers}
+            if content is not None:
+                request_kwargs["content"] = content
+            if data is not None:
+                request_kwargs["data"] = data
+            if json is not None:
+                request_kwargs["json"] = json
+            if params is not None:
+                request_kwargs["params"] = params
+            if timeout is not None:
+                request_kwargs["timeout"] = timeout
+            request = client.build_request(method, url, **request_kwargs)
+            send_kwargs: dict[str, Any] = {"stream": True}
+            # A redirect must never replay a write. HTTPX would resend the
+            # original method and body for 307/308, so writes never follow.
+            if method.upper() in _READ_METHODS:
+                if follow_redirects is not None:
+                    send_kwargs["follow_redirects"] = follow_redirects
+            else:
+                send_kwargs["follow_redirects"] = False
+            response = await client.send(request, **send_kwargs)
+            publish_cooldown(response, attempts)
+            try:
+                await response.aread()
+            finally:
+                await response.aclose()
+            return response
+
+        def should_retry(result: httpx.Response) -> bool:
+            return _retryable_response(method, result)
 
         retrying = AsyncRetrying(
             stop=stop_after_attempt(policy.max_attempts),
@@ -275,12 +359,13 @@ class HttpService:
             sleep=policy.sleep,
         )
 
-        attempts = 0
         retrying.begin()
         retry_state = RetryCallState(retry_object=retrying, fn=None, args=(), kwargs={})
         while True:
             try:
-                action = await retrying.iter(retry_state=retry_state)
+                action: Any = retrying.iter(retry_state=retry_state)
+                if inspect.isawaitable(action):
+                    action = await action
             except RetryError as exc:
                 failed = exc.last_attempt.exception()
                 status_code: int | None = None
@@ -307,11 +392,6 @@ class HttpService:
                 try:
                     async with asyncio.timeout(remaining):
                         response = await send_once()
-                    try:
-                        async with asyncio.timeout(max(0.0, deadline - loop.time())):
-                            await response.aread()
-                    finally:
-                        await response.aclose()
                 except TimeoutError:
                     raise HttpRequestError("overall deadline exceeded", attempts, url=url) from None
                 except httpx.TransportError as exc:

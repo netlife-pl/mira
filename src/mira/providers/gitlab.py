@@ -18,6 +18,7 @@ import httpx
 
 from mira.exceptions import ProviderError
 from mira.http import (
+    HttpRequestError,
     HttpRetryPolicy,
     HttpService,
     current_http_service,
@@ -143,8 +144,7 @@ class GitLabProvider(BaseProvider):
             try:
                 next_url = same_origin_next_link(self._api, resp.headers.get("link", ""))
             except ValueError as exc:
-                logger.warning("GitLab pagination stopped: %s", exc)
-                break
+                raise ProviderError(f"Rejected GitLab pagination link: {exc}") from exc
         return out
 
     async def _self_username(self) -> str:
@@ -271,7 +271,7 @@ class GitLabProvider(BaseProvider):
         )
         try:
             resp = await self._request("GET", url, ok=(200, 404))
-        except ProviderError as exc:
+        except (ProviderError, HttpRequestError) as exc:
             logger.warning("Failed to fetch %s@%s: %s", path, ref, exc)
             return ""
         return resp.text if resp.status_code == 200 else ""
@@ -284,6 +284,8 @@ class GitLabProvider(BaseProvider):
         )
         try:
             items = await self._paginate(url)
+        except ProviderError:
+            raise
         except Exception as exc:
             logger.debug("Failed to fetch repo tree: %s", exc)
             return []
@@ -381,8 +383,12 @@ class GitLabProvider(BaseProvider):
                 try:
                     await self.post_comment(pr_info, note)
                     posted += 1
-                except ProviderError:
+                except (ProviderError, HttpRequestError):
                     logger.warning("Plain-note fallback also failed for %s:%s", comment.path, line)
+            except HttpRequestError as exc:
+                # The write may already have been applied; a plain-note retry
+                # could duplicate the finding, so leave it to the next review.
+                logger.warning("Inline note transport failed for %s:%s: %s", comment.path, line, exc)
 
         review_body = ""
         if result.summary:
@@ -392,7 +398,7 @@ class GitLabProvider(BaseProvider):
         if review_body:
             try:
                 await self.post_comment(pr_info, review_body)
-            except ProviderError as exc:
+            except (ProviderError, HttpRequestError) as exc:
                 logger.warning("Failed to post MR summary note: %s", exc)
 
         logger.info("GitLab: posted %d/%d review notes", posted, len(result.comments))
@@ -505,7 +511,7 @@ class GitLabProvider(BaseProvider):
                     "PUT", f"{self._mr(pr_info)}/discussions/{tid}", data={"resolved": "true"}
                 )
                 resolved += 1
-            except ProviderError as exc:
+            except (ProviderError, HttpRequestError) as exc:
                 logger.warning("Failed to resolve discussion %s: %s", tid, exc)
         return resolved
 

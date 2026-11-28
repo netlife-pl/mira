@@ -15,6 +15,7 @@ from typing import Any
 
 from mira.config import load_config
 from mira.http import (
+    HttpRequestError,
     HttpRetryPolicy,
     HttpService,
     current_http_service,
@@ -61,14 +62,18 @@ async def list_gitlab_projects(
         f"{base_url.rstrip('/')}/projects?membership=true&simple=true&active=true&per_page=100"
     )
     while url:
-        resp = await service.request(
-            url,
-            method="GET",
-            credential=token,
-            headers={"PRIVATE-TOKEN": token},
-            timeout=30.0,
-            policy=HttpRetryPolicy(deadline_seconds=150.0),
-        )
+        try:
+            resp = await service.request(
+                url,
+                method="GET",
+                credential=token,
+                headers={"PRIVATE-TOKEN": token},
+                timeout=30.0,
+                policy=HttpRetryPolicy(deadline_seconds=150.0),
+            )
+        except HttpRequestError as exc:
+            logger.warning("GitLab project list stopped after retry exhaustion: %s", exc)
+            break
         if resp.status_code != 200:
             logger.warning("GitLab project list failed: %d %s", resp.status_code, resp.text[:200])
             break

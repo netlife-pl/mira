@@ -113,10 +113,11 @@ async def test_service_honours_retry_after_and_extends_shared_cooldown() -> None
 
 
 async def test_service_does_not_retry_before_server_wait() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, headers={"retry-after": "10"})
+    calls: list[httpx.Request] = []
 
-    calls: list[float] = []
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(503, headers={"retry-after": "10"})
 
     async def fail_fast_sleep(seconds: float) -> None:
         raise AssertionError(f"unexpected sleep: {seconds}")
@@ -129,7 +130,7 @@ async def test_service_does_not_retry_before_server_wait() -> None:
     )
     with pytest.raises(HttpRequestError):
         await service.request("https://api.example.test/v1/read", method="GET", policy=policy)
-    assert calls == []
+    assert len(calls) == 1
 
 
 async def test_service_does_not_replay_write_after_transport_failure() -> None:
@@ -229,36 +230,90 @@ async def test_service_isolates_cooldowns_by_origin_and_credential() -> None:
     assert len({key_a, key_b, key_c}) == 3
 
 
-async def test_service_cancellation_does_not_extend_shared_cooldown() -> None:
-    entered = asyncio.Event()
+async def test_service_normalizes_origin_for_cooldowns_and_client_pool() -> None:
+    clients = 0
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        entered.set()
-        await asyncio.sleep(10)
+    def factory(**kwargs):
+        nonlocal clients
+        clients += 1
+        return httpx.AsyncClient(transport=_transport(lambda request: httpx.Response(200)), **kwargs)
+
+    service = HttpService(client_factory=factory)
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
+    await service.request("https://one.test/a", policy=policy, credential="token")
+    await service.request("https://ONE.test:443/b", policy=policy, credential="token")
+
+    assert clients == 1
+    assert service._cooldown_key("https://one.test", "token") == service._cooldown_key(
+        "https://ONE.test:443", "token"
+    )
+    await service.aclose()
+
+
+async def test_service_cancellation_does_not_extend_shared_cooldown() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"retry-after": "10"})
         return httpx.Response(200)
 
     service = HttpService(
         client_factory=lambda **kwargs: httpx.AsyncClient(transport=_transport(handler), **kwargs)
     )
-    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=10)
+    key = service._cooldown_key("https://api.example.test", "token")
+    with pytest.raises(HttpRequestError):
+        await service.request(
+            "https://api.example.test/v1/read",
+            policy=HttpRetryPolicy(max_attempts=1, deadline_seconds=10),
+            credential="token",
+        )
+    not_before = service._cooldowns[key].not_before
+
     task = asyncio.create_task(
-        service.request("https://api.example.test/v1/read", policy=policy, credential="token")
+        service.request(
+            "https://api.example.test/v1/read",
+            policy=HttpRetryPolicy(max_attempts=1, deadline_seconds=10),
+            credential="token",
+        )
     )
-    await entered.wait()
+    await asyncio.sleep(0.01)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert (
-        service._cooldowns.get(service._cooldown_key("https://api.example.test", "token")) is None
-        or service._cooldowns[service._cooldown_key("https://api.example.test", "token")].not_before
-        == 0
-    )
+    assert service._cooldowns[key].not_before == not_before
+    await service.aclose()
 
 
 async def test_service_close_is_idempotent() -> None:
     service = HttpService()
     await service.aclose()
     await service.aclose()
+
+
+async def test_service_closes_remaining_clients_when_one_close_fails() -> None:
+    class _Client:
+        def __init__(self, fail: bool) -> None:
+            self.fail = fail
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+            if self.fail:
+                raise RuntimeError("close failed")
+
+    first, second = _Client(True), _Client(False)
+    service = HttpService()
+    service._clients["first"] = first
+    service._clients["second"] = second
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        await service.aclose()
+
+    assert first.closed
+    assert second.closed
 
 
 async def test_service_applies_transport_retries_with_retry_after_wait() -> None:
@@ -329,40 +384,33 @@ async def test_service_scope_owns_temporary_runtime_when_unbound() -> None:
 async def test_service_reuses_real_http_connections() -> None:
     connections = 0
 
-    barrier = asyncio.Barrier(3)
-
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal connections
         connections += 1
-        while True:
-            line = await reader.readline()
-            if not line or line == b"\r\n":
-                break
         body = b'{"ok":true}'
         while True:
-            await barrier.wait()
+            if not await reader.readline():
+                return
+            while True:
+                line = await reader.readline()
+                if not line or line == b"\r\n":
+                    break
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n"
                 b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
             )
             await writer.drain()
-            while True:
-                line = await reader.readline()
-                if not line or line == b"\r\n":
-                    break
 
     server = await asyncio.start_server(handler, host="127.0.0.1", port=0)
     port = server.sockets[0].getsockname()[1]
     service = HttpService()
     policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
-    responses = await asyncio.gather(
-        *[
-            service.request(f"http://127.0.0.1:{port}/read", policy=policy, credential="token")
-            for _ in range(3)
-        ]
-    )
-    assert [response.status_code for response in responses] == [200, 200, 200]
-    assert connections <= 3
+    for _ in range(2):
+        response = await service.request(
+            f"http://127.0.0.1:{port}/read", policy=policy, credential="token"
+        )
+        assert response.status_code == 200
+    assert connections == 1
     await service.aclose()
     server.close()
     await server.wait_closed()
@@ -417,6 +465,118 @@ async def test_client_configuration_does_not_leak_between_requests() -> None:
     assert after.status_code == 302
 
 
+async def test_service_accepts_mapping_and_object_client_options() -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("x-client"))
+        return httpx.Response(200)
+
+    service = HttpService(
+        client_factory=lambda **kwargs: httpx.AsyncClient(transport=_transport(handler), **kwargs)
+    )
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
+    mapped = await service.request(
+        "https://api.example.test/v1/read",
+        policy=policy,
+        client_kwargs={"headers": {"X-Client": "mira"}},
+    )
+    object_option = await service.request(
+        "https://api.example.test/v1/read",
+        policy=policy,
+        client_kwargs={"timeout": httpx.Timeout(5.0)},
+    )
+    headers_option = await service.request(
+        "https://api.example.test/v1/read",
+        policy=policy,
+        client_kwargs={"headers": httpx.Headers({"X-Client": "headers"})},
+    )
+
+    assert mapped.status_code == 200
+    assert object_option.status_code == 200
+    assert headers_option.status_code == 200
+    assert seen == ["mira", None, "headers"]
+    await service.aclose()
+
+
+async def test_service_does_not_follow_redirect_for_writes() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(307, headers={"location": "/target"})
+
+    service = HttpService(
+        client_factory=lambda **kwargs: httpx.AsyncClient(transport=_transport(handler), **kwargs)
+    )
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
+    response = await service.request(
+        "https://api.example.test/v1/write",
+        method="POST",
+        content=b"payload",
+        follow_redirects=True,
+        policy=policy,
+    )
+
+    assert response.status_code == 307
+    assert attempts == 1
+    await service.aclose()
+
+
+class _FailingBodyStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        raise httpx.ReadTimeout("body read timed out")
+        yield b""
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_service_records_429_cooldown_before_body_read_fails() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"retry-after": "0.05"},
+            stream=_FailingBodyStream(),
+        )
+
+    service = HttpService(
+        client_factory=lambda **kwargs: httpx.AsyncClient(transport=_transport(handler), **kwargs)
+    )
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=1)
+    with pytest.raises(HttpRequestError):
+        await service.request(
+            "https://api.example.test/v1/read", policy=policy, credential="token"
+        )
+
+    key = service._cooldown_key("https://api.example.test", "token")
+    assert service._cooldowns[key].not_before > asyncio.get_running_loop().time()
+    await service.aclose()
+
+
+async def test_cross_origin_redirect_does_not_set_original_cooldown() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.example.test":
+            return httpx.Response(302, headers={"location": "https://cdn.example.test/files"})
+        return httpx.Response(429, headers={"retry-after": "1000000"})
+
+    service = HttpService(
+        client_factory=lambda **kwargs: httpx.AsyncClient(transport=_transport(handler), **kwargs)
+    )
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=1)
+    with pytest.raises(HttpRequestError):
+        await service.request(
+            "https://api.example.test/v1/read",
+            policy=policy,
+            credential="token",
+            follow_redirects=True,
+        )
+
+    assert service._cooldown_key("https://api.example.test", "token") not in service._cooldowns
+    await service.aclose()
+
+
 class _FlakyDrainResponse:
     def __init__(self, *, fail_drain: bool) -> None:
         self.status_code = 200
@@ -437,7 +597,10 @@ class _FlakyDrainClient:
         self.requests = 0
         self.responses: list[_FlakyDrainResponse] = []
 
-    async def request(self, method: str, url: str, **kwargs) -> _FlakyDrainResponse:
+    def build_request(self, method: str, url: str, **kwargs) -> httpx.Request:
+        return httpx.Request(method, url, **kwargs)
+
+    async def send(self, request: httpx.Request, **kwargs) -> _FlakyDrainResponse:
         self.requests += 1
         response = _FlakyDrainResponse(fail_drain=self.requests == 1)
         self.responses.append(response)

@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from mira.config import FilterConfig, MiraConfig
-from mira.http import HttpService
+from mira.http import HttpRequestError, HttpService
 from mira.platforms.gitlab.auth import GitLabTokenAuth
 from mira.platforms.server import create_app
 
@@ -518,6 +518,36 @@ async def test_list_gitlab_projects_stops_on_cross_origin_next_link():
 
     assert [p["path_with_namespace"] for p in projects] == ["netlife/wfp"]
     assert len(service.urls) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_gitlab_projects_keeps_pages_before_exhausted_retry():
+    from mira.platforms.gitlab import webhook as gw
+
+    class _FailsAfterFirst(HttpService):
+        def __init__(self):
+            super().__init__()
+            self.urls: list[str] = []
+
+        async def request(self, url, *, method="GET", **kwargs):
+            self.urls.append(url)
+            if len(self.urls) == 1:
+                return httpx.Response(
+                    200,
+                    json=[{"path_with_namespace": "netlife/wfp", "visibility": "private"}],
+                    headers={
+                        "link": '<https://gitlab.com/api/v4/projects?page=2>; rel="next"'
+                    },
+                    request=httpx.Request(method, url),
+                )
+            raise HttpRequestError("terminal transport failure", 5, status_code=503, url=url)
+
+    service = _FailsAfterFirst()
+    with patch("mira.platforms.gitlab.webhook.current_http_service", lambda: service):
+        projects = await gw.list_gitlab_projects("tok", "https://gitlab.com/api/v4")
+
+    assert [p["path_with_namespace"] for p in projects] == ["netlife/wfp"]
+    assert len(service.urls) == 2
 
 
 @pytest.mark.asyncio

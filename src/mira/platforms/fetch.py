@@ -14,7 +14,7 @@ import logging
 import re
 import tarfile
 from typing import Any, Protocol
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -25,6 +25,8 @@ from mira.platforms.links import parse_next_link
 logger = logging.getLogger(__name__)
 
 _MAX_TREE_PAGES = 1000
+_MAX_ARCHIVE_REDIRECTS = 5
+_MAX_RETRY_BUDGET_SECONDS = 300.0
 
 # Query parameters GitLab itself appends to keyset ``next`` links on the
 # repository tree endpoint. Any other parameter not present in the original
@@ -96,6 +98,27 @@ def _bitbucket_tree_paths(entries: object) -> tuple[list[str], set[str]]:
         if kind == "commit_file":
             files.append(path)
     return files, paths
+
+
+def _retry_budget(read_timeout: float) -> float:
+    return min(_MAX_RETRY_BUDGET_SECONDS, max(read_timeout * 5, 60))
+
+
+def _same_origin(left: str, right: str) -> bool:
+    try:
+        a = httpx.URL(left)
+        b = httpx.URL(right)
+    except httpx.InvalidURL:
+        return False
+
+    def effective_origin(parsed: httpx.URL) -> tuple[str, str, int | None]:
+        scheme = parsed.scheme.lower()
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else 80 if scheme == "http" else None
+        return scheme, parsed.host.lower(), port
+
+    return not b.userinfo and effective_origin(a) == effective_origin(b)
 
 
 async def _fetch_branch(url: str, headers: dict[str, str]) -> object:
@@ -302,6 +325,7 @@ class GitLabRepoFetcher:
         params: dict[str, Any] | None = None,
         read_timeout: float = 30.0,
         follow_redirects: bool = False,
+        include_token: bool = True,
     ) -> httpx.Response:
         service = self._http_service or current_http_service()
         if service is None:
@@ -319,15 +343,12 @@ class GitLabRepoFetcher:
             url,
             method=method,
             credential=self._token,
-            headers={"PRIVATE-TOKEN": self._token},
+            headers={"PRIVATE-TOKEN": self._token} if include_token else {},
             params=params,
             timeout=read_timeout,
             follow_redirects=follow_redirects or None,
-            policy=HttpRetryPolicy(deadline_seconds=max(read_timeout * 5, 60)),
+            policy=HttpRetryPolicy(deadline_seconds=_retry_budget(read_timeout)),
         )
-
-    def _headers(self) -> dict[str, str]:
-        return {"PRIVATE-TOKEN": self._token}
 
     @staticmethod
     def _pid(owner: str, repo: str) -> str:
@@ -338,7 +359,7 @@ class GitLabRepoFetcher:
 
     async def default_branch(self, owner: str, repo: str) -> str:
         try:
-            resp = await self._request("GET", self._project(owner, repo))
+            resp = await self._request("GET", self._project(owner, repo), read_timeout=15.0)
             resp.raise_for_status()
             return str(resp.json().get("default_branch", "main"))
         except Exception as exc:
@@ -347,7 +368,7 @@ class GitLabRepoFetcher:
 
     async def branch_head(self, owner: str, repo: str, branch: str) -> str:
         url = f"{self._project(owner, repo)}/repository/branches/{quote(branch, safe='')}"
-        resp = await self._request("GET", url)
+        resp = await self._request("GET", url, read_timeout=15.0)
         resp.raise_for_status()
         try:
             data = resp.json()
@@ -447,14 +468,28 @@ class GitLabRepoFetcher:
         indexable_paths: set[str] | None = None,
     ) -> dict[str, str] | None:
         url = f"{self._project(owner, repo)}/repository/archive.tar.gz"
+        initial_url = url
+        params: dict[str, Any] | None = {"sha": ref}
         try:
-            resp = await self._request(
-                "GET",
-                url,
-                params={"sha": ref},
-                read_timeout=120.0,
-                follow_redirects=True,
-            )
+            for _ in range(_MAX_ARCHIVE_REDIRECTS + 1):
+                resp = await self._request(
+                    "GET",
+                    url,
+                    params=params,
+                    read_timeout=120.0,
+                    include_token=_same_origin(url, initial_url),
+                )
+                if resp.status_code not in (301, 302, 303, 307, 308):
+                    break
+                location = resp.headers.get("location")
+                if not location:
+                    logger.warning("Tarball redirect for %s/%s had no location", owner, repo)
+                    return None
+                url = urljoin(url, location)
+                params = None
+            else:
+                logger.warning("Tarball redirect limit exceeded for %s/%s", owner, repo)
+                return None
             if resp.status_code != 200:
                 logger.warning("Tarball fetch failed for %s/%s: %d", owner, repo, resp.status_code)
                 return None
@@ -778,7 +813,7 @@ class BitbucketRepoFetcher:
 def _next_link(link_header: str) -> str | None:
     """Extract the rel="next" URL from a Link header (GitLab keyset pagination)."""
     try:
-        return parse_next_link(link_header)
+        return parse_next_link(link_header, strict=True)
     except ValueError as exc:
         raise IncompleteTreeError(str(exc)) from exc
 

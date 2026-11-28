@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from mira.exceptions import ProviderError
-from mira.http import HttpService
+from mira.http import HttpRequestError, HttpService
 from mira.models import PRInfo, ReviewComment, ReviewResult, Severity
 from mira.providers import create_provider
 from mira.providers.gitlab import GitLabProvider, _build_unified_diff, parse_mr_url
@@ -201,7 +201,7 @@ async def test_post_review_replays_only_explicit_429_write() -> None:
     provider = GitLabProvider("tok", http_service=service)
     with patch("mira.providers.gitlab.current_http_service", lambda: service):
         await provider.post_comment(_PR, "hello")
-    assert len(bodies) == 2
+    assert bodies == [b"body=hello", b"body=hello"]
 
 
 class TestPostReview:
@@ -512,8 +512,69 @@ async def test_pagination_refuses_cross_origin_next_link():
         )
 
     provider = GitLabProvider("tok")
-    with _patch(handler):
-        tree = await provider.get_repo_tree(_PR, "main")
+    with _patch(handler), pytest.raises(ProviderError, match="origin"):
+        await provider.get_repo_tree(_PR, "main")
 
-    assert tree == ["a.py"]
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_file_content_returns_empty_when_retries_are_exhausted():
+    request = httpx.Request("GET", "https://gitlab.example.invalid/file")
+    provider = GitLabProvider("tok")
+
+    with _patch(lambda *args, **kwargs: (_ for _ in ()).throw(
+        HttpRequestError("terminal transport failure", 5, status_code=503, url=request.url)
+    )):
+        body = await provider.get_file_content(_PR, "a.py", "main")
+
+    assert body == ""
+
+
+@pytest.mark.asyncio
+async def test_post_review_does_not_fallback_to_note_after_ambiguous_write():
+    calls: list[str] = []
+
+    def handler(method, url, **kw):
+        calls.append(url)
+        if url.endswith("/changes"):
+            return _FakeResp(json_data={"diff_refs": {}, "changes": []})
+        raise HttpRequestError("terminal transport failure", 5, status_code=503, url=url)
+
+    result = ReviewResult(
+        comments=[
+            ReviewComment(
+                path="a.py",
+                line=10,
+                end_line=None,
+                severity=Severity.WARNING,
+                category="bug",
+                title="x",
+                body="y",
+                confidence=0.9,
+            )
+        ],
+        summary="",
+        key_issues=[],
+    )
+    with _patch(handler):
+        await GitLabProvider("tok").post_review(_PR, result)
+
+    assert not any(url.endswith("/notes") for url in calls)
+
+
+@pytest.mark.asyncio
+async def test_resolve_threads_continues_after_exhausted_retry():
+    calls: list[str] = []
+
+    def handler(method, url, **kw):
+        calls.append(url)
+        if len(calls) == 1:
+            raise HttpRequestError("terminal transport failure", 5, status_code=503, url=url)
+        return _FakeResp(status=200, json_data={})
+
+    with _patch(handler):
+        resolved = await GitLabProvider("tok").resolve_threads(_PR, ["d1", "d2"])
+
+    assert resolved == 1
+    assert len(calls) == 2

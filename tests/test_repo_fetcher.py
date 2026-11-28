@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from mira.http import HttpService
+from mira.http import HttpRequestError, HttpRetryPolicy, HttpService
 from mira.platforms import fetch
 from mira.platforms.fetch import (
     BitbucketRepoFetcher,
@@ -426,6 +426,7 @@ async def test_file_content_failure_returns_none_and_releases_semaphore(fetcher,
             "example", "app", "src/main.py", "feature+draft", semaphore
         )
         assert content is None
+        assert acquired and all(acquired)
         assert not semaphore.locked()
         return
     client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
@@ -579,6 +580,80 @@ async def test_repo_tree_preserves_ref_across_pages(monkeypatch, fetcher, ref):
             assert request.url.params.multi_items() == expected
 
 
+class TestGitLabFetchConfiguration:
+    @pytest.mark.asyncio
+    async def test_branch_and_default_branch_keep_15s_timeout(self):
+        seen: list[float] = []
+
+        def serve(request):
+            seen.append(request.extensions["timeout"]["read"])
+            if request.url.path.endswith("/branches/main"):
+                return httpx.Response(200, json={"commit": {"id": "a" * 40}})
+            return httpx.Response(200, json={"default_branch": "main"})
+
+        fetcher, _ = _gitlab_fetcher_with_transport(serve)
+        assert await fetcher.default_branch("example", "repo") == "main"
+        assert await fetcher.branch_head("example", "repo", "main") == "a" * 40
+        assert seen == [15.0, 15.0]
+
+    @pytest.mark.asyncio
+    async def test_archive_retry_budget_stays_within_300s(self):
+        budgets: list[float] = []
+
+        async def serve(method, url, **kwargs):
+            budgets.append(kwargs["policy"].deadline_seconds)
+            response = _resp()
+            response.content = _make_targz("root", {"a.py": "x"})
+            return response
+
+        with _patch_gitlab_service(serve):
+            result = await GitLabRepoFetcher("synthetic").repo_tarball("example", "app", "main")
+        assert result == {"a.py": "x"}
+        assert budgets == [300.0]
+
+    @pytest.mark.asyncio
+    async def test_archive_same_origin_explicit_default_port_keeps_token(self):
+        requests: list[httpx.Request] = []
+        blob = _make_targz("root", {"a.py": "x"})
+
+        def serve(request):
+            requests.append(request)
+            if len(requests) == 1:
+                return httpx.Response(
+                    302,
+                    headers={"location": "https://gitlab.com:443/downloads/archive.tar.gz"},
+                )
+            return httpx.Response(200, content=blob)
+
+        fetcher, _ = _gitlab_fetcher_with_transport(serve)
+        result = await fetcher.repo_tarball("example", "app", "main")
+
+        assert result == {"a.py": "x"}
+        assert "private-token" in requests[1].headers
+
+    @pytest.mark.asyncio
+    async def test_archive_cross_origin_redirect_drops_private_token(self):
+        requests: list[httpx.Request] = []
+        blob = _make_targz("root", {"a.py": "x"})
+
+        def serve(request):
+            requests.append(request)
+            if len(requests) == 1:
+                return httpx.Response(
+                    302,
+                    headers={"location": "https://downloads.example/archive.tar.gz"},
+                )
+            assert request.url.host == "downloads.example"
+            return httpx.Response(200, content=blob)
+
+        fetcher, _ = _gitlab_fetcher_with_transport(serve)
+        result = await fetcher.repo_tarball("example", "app", "main")
+
+        assert result == {"a.py": "x"}
+        assert "private-token" in requests[0].headers
+        assert "private-token" not in requests[1].headers
+
+
 class TestGitLabTreePagination:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -619,6 +694,28 @@ class TestGitLabTreePagination:
             await GitLabRepoFetcher("synthetic", "https://gitlab.example.invalid/api/v4").repo_tree(
                 "example", "app", "main"
             )
+
+    @pytest.mark.asyncio
+    async def test_rejects_malformed_next_link_beside_valid_prev(self):
+        endpoint = "https://gitlab.example.invalid/api/v4/projects/example%2Fapp/repository/tree"
+        link = (
+            f'<{endpoint}?recursive=true&per_page=100&pagination=keyset&ref=main>; rel="prev", '
+            "not-a-link"
+        )
+        requested = 0
+
+        async def serve(method, url, **kwargs):
+            nonlocal requested
+            requested += 1
+            if requested > 1:
+                pytest.fail("Followed a malformed pagination link")
+            return _resp([{"type": "blob", "path": "a.py"}], headers={"link": link})
+
+        with _patch_gitlab_service(serve), pytest.raises(IncompleteTreeError):
+            await GitLabRepoFetcher("synthetic", "https://gitlab.example.invalid/api/v4").repo_tree(
+                "example", "app", "main"
+            )
+        assert requested == 1
 
     @pytest.mark.asyncio
     async def test_follows_keyset_link(self):
@@ -901,32 +998,47 @@ async def test_invalid_tree_json_is_explicit_fetch_error(fetcher):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fetcher", [GitHubRepoFetcher, GitLabRepoFetcher, ForgejoRepoFetcher])
 async def test_tree_http_error_is_not_an_empty_or_partial_list(fetcher):
+    if fetcher is GitLabRepoFetcher:
+        with patch(
+            "mira.platforms.fetch.HttpRetryPolicy",
+            lambda **kwargs: HttpRetryPolicy(max_attempts=1, deadline_seconds=1),
+        ):
+            fetcher, _ = _gitlab_fetcher_with_transport(
+                lambda request: httpx.Response(
+                    503,
+                    headers={"retry-after": "0"},
+                    request=request,
+                )
+            )
+            with pytest.raises(HttpRequestError):
+                await fetcher.repo_tree("example", "app", "main")
+        return
     response = httpx.Response(
         503,
         headers={"retry-after": "0"},
         request=httpx.Request("GET", "https://example.invalid/tree"),
     )
-    cm = (
-        _patch_gitlab_service([response])
-        if fetcher is GitLabRepoFetcher
-        else _patch_client([response])
-    )
-    with cm, pytest.raises(httpx.HTTPStatusError):
+    with _patch_client([response]), pytest.raises(httpx.HTTPStatusError):
         await fetcher("synthetic").repo_tree("example", "app", "main")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fetcher", [GitHubRepoFetcher, GitLabRepoFetcher, ForgejoRepoFetcher])
 async def test_tree_timeout_is_not_an_empty_or_partial_list(fetcher):
-    def side_effect(method, url, **kwargs):
-        raise httpx.ReadTimeout("synthetic timeout", request=httpx.Request(method, url))
+    if fetcher is GitLabRepoFetcher:
+        def serve(request):
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
 
-    cm = (
-        _patch_gitlab_service(side_effect)
-        if fetcher is GitLabRepoFetcher
-        else _patch_client(httpx.ReadTimeout("synthetic timeout"))
-    )
-    with cm, pytest.raises(httpx.ReadTimeout):
+        with patch(
+            "mira.platforms.fetch.HttpRetryPolicy",
+            lambda **kwargs: HttpRetryPolicy(max_attempts=1, deadline_seconds=1),
+        ):
+            fetcher, _ = _gitlab_fetcher_with_transport(serve)
+            with pytest.raises(HttpRequestError):
+                await fetcher.repo_tree("example", "app", "main")
+        return
+
+    with _patch_client(httpx.ReadTimeout("synthetic timeout")), pytest.raises(httpx.ReadTimeout):
         await fetcher("synthetic").repo_tree("example", "app", "main")
 
 

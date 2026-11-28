@@ -8,6 +8,7 @@ import pytest
 
 from mira.config import LLMConfig, MiraConfig
 from mira.dashboard import models_config
+from mira.http import HttpRequestError
 from mira.index import indexer
 from mira.index.store import FileSummary, IndexStore
 from mira.platforms import index_handlers
@@ -216,6 +217,18 @@ async def test_branch_lookup_http_error_still_indexes_changed_files(index_store)
         side_effect=httpx.HTTPStatusError(
             "Unavailable", request=request, response=httpx.Response(503, request=request)
         )
+    )
+    await push(fetcher, ["gone.py"], ["keep.py"])
+    assert index_store.all_paths() == {"keep.py", "gone.py"}
+    assert index_store.get_summary("keep.py").summary == "current"
+    assert fetcher.refs == ["main"]
+    assert index_store.claim_index_run().needs_reconciliation
+
+
+async def test_branch_lookup_http_request_error_still_indexes_changed_files(index_store):
+    fetcher = Fetcher(current_files())
+    fetcher.branch_head = AsyncMock(
+        side_effect=HttpRequestError("terminal transport failure", 5, status_code=503)
     )
     await push(fetcher, ["gone.py"], ["keep.py"])
     assert index_store.all_paths() == {"keep.py", "gone.py"}
