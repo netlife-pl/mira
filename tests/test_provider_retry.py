@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
@@ -10,7 +11,7 @@ import httpx
 import pytest
 from tenacity import wait_fixed
 
-from mira.providers.retry import parse_retry_after, retry_rate_limited
+from mira.providers.retry import parse_retry_after, request_with_retry, retry_rate_limited
 
 FIXED_NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -30,6 +31,7 @@ class _Harness:
         fallback: object | None = None,
         sleep: object | None = None,
         elapsed: object | None = None,
+        transport_errors: bool = False,
     ) -> None:
         self.scripts: list[tuple[int, dict[str, str]]] = []
         self.sends: list[httpx.Request] = []
@@ -38,6 +40,7 @@ class _Harness:
         self._fallback = fallback
         self._sleep = sleep if sleep is not None else self._record_sleep
         self._elapsed = elapsed
+        self._transport_errors = transport_errors
         self.raise_in_send: Exception | None = None
 
     async def _record_sleep(self, seconds: float) -> None:
@@ -60,6 +63,7 @@ class _Harness:
             now=self._now,
             fallback=self._fallback,
             elapsed=self._elapsed,
+            transport_errors=self._transport_errors,
         )
         async def _do() -> httpx.Response:
             return await client.request(method, url)
@@ -134,8 +138,21 @@ async def test_past_date_and_zero(header: str, expected: float) -> None:
         "nan",
         "inf",
         "Sun, 01 Jan 10000 00:00:00 GMT",
+        "1_000",
+        "Fri, 02 Jan 2026 12:00:00 GMT trailing",
     ],
-    ids=["missing", "empty", "spaces", "garbage", "negative", "nan", "inf", "bad-date"],
+    ids=[
+        "missing",
+        "empty",
+        "spaces",
+        "garbage",
+        "negative",
+        "nan",
+        "inf",
+        "bad-date",
+        "numeric-separator",
+        "trailing-token",
+    ],
 )
 async def test_invalid_retry_after_uses_fallback(header: str | None) -> None:
     h = _Harness(fallback=wait_fixed(1))
@@ -248,6 +265,82 @@ async def test_transport_error_unchanged() -> None:
     assert h.delays == []
 
 
+async def test_transport_errors_retried_when_enabled() -> None:
+    h = _Harness(transport_errors=True)
+    h.scripts = [(200, {})]
+    h.raise_in_send = httpx.ConnectError("boom")
+    calls = {"n": 0}
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        h.sends.append(request)
+        if calls["n"] == 1:
+            raise httpx.ConnectError("transient")
+        return httpx.Response(200, request=request)
+
+    h._handler = _handler  # type: ignore[method-assign]
+
+    result = await h.run()
+
+    assert result.status_code == 200
+    assert len(h.sends) == 2
+    assert len(h.delays) == 1
+
+
+async def test_transport_exhaustion_reraises_last_error() -> None:
+    h = _Harness(transport_errors=True)
+    h.raise_in_send = httpx.ConnectError("always fails")
+
+    with pytest.raises(httpx.ConnectError):
+        await h.run()
+
+    assert len(h.sends) == 3
+
+
+async def test_mixed_rate_limit_and_transport_share_one_budget() -> None:
+    h = _Harness(transport_errors=True, fallback=wait_fixed(0))
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        h.sends.append(request)
+        if len(h.sends) == 1:
+            raise httpx.ConnectError("transient")
+        return httpx.Response(429, headers={"Retry-After": "0"}, request=request)
+
+    h._handler = _handler  # type: ignore[method-assign]
+
+    result = await h.run()
+
+    assert result.status_code == 429
+    assert len(h.sends) == 3
+    assert h.delays == [0, 0]
+
+
+async def test_redirected_post_is_not_replayed() -> None:
+    methods: list[str] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(
+                303,
+                headers={"Location": "https://example.test/redirected"},
+                request=request,
+            )
+        return httpx.Response(429, headers={"Retry-After": "0"}, request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        result = await request_with_retry(
+            client, "POST", "https://example.test/", follow_redirects=True
+        )
+    finally:
+        await client.aclose()
+
+    assert result.status_code == 429
+    assert methods.count("POST") == 1
+    assert methods.count("GET") == 1
+
+
 async def test_cancellation_propagates() -> None:
     gate = asyncio.Event()
 
@@ -278,6 +371,7 @@ async def test_cancellation_propagates() -> None:
 async def test_retry_state_is_per_invocation() -> None:
     """Two concurrent calls through one decorated wrapper stay isolated."""
     gate = asyncio.Event()
+    entered_sleep = asyncio.Event()
     sends: list[str] = []
     delays: list[float] = []
     counts: dict[str, int] = {}
@@ -296,6 +390,7 @@ async def test_retry_state_is_per_invocation() -> None:
 
     async def _sleep(seconds: float) -> None:
         delays.append(seconds)
+        entered_sleep.set()
         if state["slow_active"]:
             await gate.wait()
 
@@ -303,21 +398,25 @@ async def test_retry_state_is_per_invocation() -> None:
     async def _do(method: str, url: str) -> httpx.Response:
         return await client.request(method, url)
 
+    slow_task: asyncio.Task[httpx.Response] | None = None
     try:
         slow_task = asyncio.create_task(_do("GET", "https://example.test/slow"))
-        while not state["slow_active"] or not delays:
-            await asyncio.sleep(0)
+        await asyncio.wait_for(entered_sleep.wait(), timeout=5)
 
-        fast_result = await _do("GET", "https://example.test/fast")
+        fast_result = await asyncio.wait_for(_do("GET", "https://example.test/fast"), timeout=5)
         assert fast_result.status_code == 200
         assert slow_task.done() is False
 
         gate.set()
-        slow_result = await slow_task
+        slow_result = await asyncio.wait_for(slow_task, timeout=5)
         assert slow_result.status_code == 200
         assert sends == ["/slow", "/fast", "/slow"]
         assert delays == [5]
     finally:
+        if slow_task is not None and not slow_task.done():
+            slow_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await slow_task
         await client.aclose()
 
 

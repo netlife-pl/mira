@@ -2106,6 +2106,32 @@ class TestGitHubRateLimitRetry:
         assert len(sends) == 3
 
     @pytest.mark.asyncio
+    async def test_github_429_and_transport_share_one_budget(self):
+        provider = GitHubProvider.__new__(GitHubProvider)
+        provider._token_supplier = _async_constant("test-token")
+        sends: list[str] = []
+
+        async def _mock_request(self, method, url, **kwargs):
+            sends.append(url)
+            request = httpx.Request(method, url)
+            # Repeating 429, 429, ConnectError would previously multiply to nine
+            # sends across the nested transport and rate-limit decorators.
+            if len(sends) % 3 == 0:
+                raise httpx.ConnectError("transient")
+            return httpx.Response(
+                429,
+                text="limited",
+                headers={"Retry-After": "0"},
+                request=request,
+            )
+
+        with patch.object(httpx.AsyncClient, "request", _mock_request):
+            out = await provider.get_repo_tree(_make_pr_info(), "main")
+
+        assert out == []  # best-effort fallback after the shared three attempts
+        assert len(sends) == 3
+
+    @pytest.mark.asyncio
     async def test_github_exhaustion_preserves_fallbacks(self):
         provider = GitHubProvider.__new__(GitHubProvider)
         provider._token_supplier = _async_constant("test-token")

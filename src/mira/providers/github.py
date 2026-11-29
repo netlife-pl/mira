@@ -288,11 +288,15 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github.v3.diff",
         }
 
-        @_retry_transient
         async def _fetch_diff() -> str:
             async with httpx.AsyncClient() as client:
                 resp = await request_with_retry(
-                    client, "GET", diff_url, headers=headers, follow_redirects=True
+                    client,
+                    "GET",
+                    diff_url,
+                    headers=headers,
+                    follow_redirects=True,
+                    transport_errors=True,
                 )
                 if resp.status_code == 406:
                     # GitHub 406s once a PR diff exceeds its ~20,000-line cap.
@@ -340,6 +344,7 @@ class GitHubProvider(BaseProvider):
                 headers=headers,
                 params={"per_page": 100, "page": page},
                 follow_redirects=True,
+                transport_errors=True,
             )
             resp.raise_for_status()
             batch = resp.json()
@@ -391,11 +396,15 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github.v3.diff",
         }
 
-        @_retry_transient
         async def _fetch() -> str:
             async with httpx.AsyncClient() as client:
                 resp = await request_with_retry(
-                    client, "GET", url, headers=headers, follow_redirects=True
+                    client,
+                    "GET",
+                    url,
+                    headers=headers,
+                    follow_redirects=True,
+                    transport_errors=True,
                 )
                 resp.raise_for_status()
                 return resp.text
@@ -1079,11 +1088,15 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github+json",
         }
 
-        @_retry_transient
         async def _fetch() -> list[str]:
             async with httpx.AsyncClient() as client:
                 resp = await request_with_retry(
-                    client, "GET", url, headers=headers, follow_redirects=True
+                    client,
+                    "GET",
+                    url,
+                    headers=headers,
+                    follow_redirects=True,
+                    transport_errors=True,
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -1104,7 +1117,6 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github.v3+json",
         }
 
-        @_retry_transient
         async def _fetch() -> str:
             async with httpx.AsyncClient() as client:
                 resp = await request_with_retry(
@@ -1113,6 +1125,7 @@ class GitHubProvider(BaseProvider):
                     url,
                     headers=headers,
                     params={"ref": ref},
+                    transport_errors=True,
                     follow_redirects=True,
                 )
                 resp.raise_for_status()

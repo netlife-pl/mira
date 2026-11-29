@@ -16,13 +16,19 @@ import asyncio
 import contextlib
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any, ParamSpec, TypeVar, cast
 
 import httpx
-from tenacity import RetryCallState, retry, retry_if_result
+from tenacity import (
+    RetryCallState,
+    retry,
+    retry_any,
+    retry_if_exception_type,
+    retry_if_result,
+)
 from tenacity.stop import stop_base
 from tenacity.wait import wait_base, wait_random_exponential
 
@@ -32,6 +38,18 @@ MAX_ATTEMPTS = 3
 RETRY_BUDGET_SECONDS = 30.0
 _FALLBACK_MAX_SECONDS = 4.0
 _SAFE_METHODS = frozenset({"GET", "HEAD"})
+_RETRYABLE_TRANSPORT = (httpx.TransportError, ConnectionError, TimeoutError)
+
+# HTTP delta-seconds or an HTTP-date. Rejects Python-only forms ("1_000") and
+# trailing junk after a date, which the email parser would otherwise ignore.
+_NUMERIC_DELAY = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_HTTP_DATE_FORMATS = (
+    "%a, %d %b %Y %H:%M:%S GMT",  # RFC 1123 / IMF-fixdate
+    "%a, %d %b %Y %H:%M:%S %z",  # same with a numeric offset
+    "%A, %d-%b-%y %H:%M:%S GMT",  # RFC 850
+    "%A, %d-%b-%y %H:%M:%S %z",
+    "%a %b %d %H:%M:%S %Y",  # asctime
+)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -41,12 +59,26 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _parse_http_date(text: str) -> datetime | None:
+    for fmt in _HTTP_DATE_FORMATS:
+        try:
+            target = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        return target
+    return None
+
+
 def parse_retry_after(value: str | None, *, now: datetime) -> float | None:
     """Parse an HTTP ``Retry-After`` header into a nonnegative delay.
 
-    Accepts either a non-negative number of seconds or an HTTP-date. Returns
-    ``None`` when the value is absent, malformed, negative, or non-finite, so
-    the caller can fall back to its normal backoff.
+    Accepts either a non-negative number of seconds or a standard HTTP-date.
+    Returns ``None`` when the value is absent, malformed, or negative, so the
+    caller can fall back to its normal backoff. A numeric value that overflows
+    float is returned as ``inf``: it is a valid, unbounded server instruction,
+    and the budget stop treats it as "do not retry".
     """
     if value is None:
         return None
@@ -54,32 +86,22 @@ def parse_retry_after(value: str | None, *, now: datetime) -> float | None:
     if not text:
         return None
 
-    try:
+    if _NUMERIC_DELAY.match(text):
         seconds = float(text)
-    except ValueError:
-        try:
-            target = parsedate_to_datetime(text)
-        except (TypeError, ValueError, OverflowError):
+        if math.isnan(seconds):
             return None
-        if target is None:
-            return None
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=UTC)
-        try:
-            remaining = (target - now).total_seconds()
-        except (TypeError, OverflowError):
-            return None
-        return max(0.0, remaining)
+        if math.isinf(seconds):
+            return float("inf")
+        return seconds
 
-    if seconds != seconds or seconds < 0:
+    target = _parse_http_date(text)
+    if target is None:
         return None
-    if math.isinf(seconds):
-        # A literal "inf"/"infinity" is malformed, but an all-digit value that
-        # overflows float is a valid unbounded instruction: stop, don't retry.
-        if text.lower() in {"inf", "+inf", "infinity", "+infinity"}:
-            return None
-        return float("inf")
-    return seconds
+    try:
+        remaining = (target - now).total_seconds()
+    except (TypeError, OverflowError):
+        return None
+    return max(0.0, remaining)
 
 
 def _last_result(retry_state: RetryCallState) -> Any | None:
@@ -177,11 +199,12 @@ class RetryAfterWait(wait_base):
 
 
 class _RetryBudgetStop(stop_base):
-    """Stop after ``max_attempts`` or once the scheduling budget is spent.
+    """Stop after ``max_attempts`` or once the elapsed scheduling budget is spent.
 
-    The proposed delay is recomputed here rather than read from
-    ``retry_state.upcoming_sleep`` so the same policy works on Tenacity 8.2
-    (which runs ``stop`` before ``wait``) and Tenacity 9.x.
+    The proposed delay comes from ``RetryAfterWait``, which caches one value per
+    attempt on ``retry_state`` so ``stop`` and ``wait`` never disagree (the
+    fallback is randomized). Using monotonic elapsed time rather than only
+    accumulated sleeps keeps a slow request from overrunning the budget.
     """
 
     def __init__(
@@ -218,8 +241,13 @@ def retry_rate_limited(
     now: Callable[[], datetime] | None = None,
     fallback: wait_base | None = None,
     elapsed: Callable[[RetryCallState], float] | None = None,
+    transport_errors: bool = False,
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
-    """Build an async decorator retrying bounded GET/HEAD 429 responses.
+    """Build an async decorator retrying bounded rate-limited reads.
+
+    With ``transport_errors=True`` transient transport failures are retried
+    under the same attempt cap and scheduling budget, so nested transport and
+    rate-limit retries cannot multiply.
 
     ``elapsed`` overrides how much wall time has passed since the invocation
     began; production uses Tenacity's monotonic ``seconds_since_start``. It
@@ -228,6 +256,13 @@ def retry_rate_limited(
 
     def decorator(fn: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         wait = RetryAfterWait(fallback=fallback, now=now)
+        if transport_errors:
+            retry_predicate = retry_any(
+                retry_if_result(_is_rate_limited_read),
+                retry_if_exception_type(_RETRYABLE_TRANSPORT),
+            )
+        else:
+            retry_predicate = retry_if_result(_is_rate_limited_read)
         wrapped = retry(
             sleep=sleep,
             stop=_RetryBudgetStop(
@@ -237,7 +272,7 @@ def retry_rate_limited(
                 elapsed=elapsed,
             ),
             wait=wait,
-            retry=retry_if_result(_is_rate_limited_read),
+            retry=retry_predicate,
             retry_error_callback=_final_response,
         )(fn)
         return cast(Callable[P, Awaitable[R]], wrapped)
@@ -246,15 +281,47 @@ def retry_rate_limited(
 
 
 @retry_rate_limited()
-async def request_with_retry(
+async def _request_read_with_retry(
     client: httpx.AsyncClient,
     method: str,
     url: str,
     **kwargs: Any,
 ) -> httpx.Response:
-    """Send one HTTPX request, retrying bounded GET/HEAD 429 responses.
+    return await client.request(method, url, **kwargs)
+
+
+@retry_rate_limited(transport_errors=True)
+async def _request_read_with_transport_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    **kwargs: Any,
+) -> httpx.Response:
+    return await client.request(method, url, **kwargs)
+
+
+async def request_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    transport_errors: bool = False,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Send one HTTPX request with a bounded, per-request retry policy.
+
+    Non-read methods bypass the retry decorator entirely: a redirect that
+    changes the method (POST -> GET) would otherwise make the response look
+    like a rate-limited read and replay the original write. With
+    ``transport_errors=True`` transient transport failures share the same
+    attempt cap and budget as rate limiting, so callers must not wrap the call
+    in another retry decorator.
 
     This helper deliberately performs no authentication, status validation,
     body parsing, or exception translation; callers keep their own contracts.
     """
-    return await client.request(method, url, **kwargs)
+    if method.upper() not in _SAFE_METHODS:
+        return await client.request(method, url, **kwargs)
+    if transport_errors:
+        return await _request_read_with_transport_retry(client, method, url, **kwargs)
+    return await _request_read_with_retry(client, method, url, **kwargs)
