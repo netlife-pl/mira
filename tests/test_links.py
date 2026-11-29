@@ -53,6 +53,24 @@ def test_parse_next_link_strict_rejects_malformed_members() -> None:
         parse_next_link(header, strict=True)
 
 
+def test_parse_next_link_strict_rejects_unterminated_quote() -> None:
+    header = (
+        '<https://gitlab.com/a?page=1>; rel="prev"; title="broken, '
+        '<https://gitlab.com/a?page=2>; rel="next"'
+    )
+    with pytest.raises(ValueError, match="Unterminated pagination link"):
+        parse_next_link(header, strict=True)
+
+
+def test_parse_next_link_strict_rejects_malformed_parameter() -> None:
+    with pytest.raises(ValueError, match="Invalid pagination link parameter"):
+        parse_next_link('<https://gitlab.com/a?page=2>; garbage', strict=True)
+
+
+def test_parse_next_link_lenient_ignores_unterminated_quote() -> None:
+    assert parse_next_link('<https://gitlab.com/a?page=2>; rel="next') is None
+
+
 def test_same_origin_rejects_malformed_target_url() -> None:
     # An invalid port makes httpx.URL raise InvalidURL, which must surface as ValueError.
     header = '<https://gitlab.com:bad/api/v4/projects?page=2>; rel="next"'

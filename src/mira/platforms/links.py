@@ -10,7 +10,7 @@ import httpx
 _LINK_PART = re.compile(r"\s*<([^<>]+)>\s*;\s*(.*?)\s*")
 
 
-def _split_unquoted(text: str, delimiter: str) -> Iterator[str]:
+def _split_unquoted(text: str, delimiter: str, *, strict: bool = False) -> Iterator[str]:
     """Split on ``delimiter`` outside angle-bracket URIs and quoted strings."""
     part: list[str] = []
     in_angle = False
@@ -39,17 +39,25 @@ def _split_unquoted(text: str, delimiter: str) -> Iterator[str]:
                 part = []
                 continue
         part.append(char)
+    if strict and (in_angle or in_quote or escaped):
+        raise ValueError("Unterminated pagination link")
     yield "".join(part)
 
 
-def _relation_values(params: str) -> list[str]:
+def _relation_values(params: str, *, strict: bool = False) -> list[str]:
     """Return every ``rel`` token from a Link parameter list."""
     values: list[str] = []
-    for param in _split_unquoted(params, ";"):
+    for param in _split_unquoted(params, ";", strict=strict):
         key, separator, value = param.partition("=")
+        if strict and (not separator or not key.strip()):
+            raise ValueError("Invalid pagination link parameter")
         if not separator or key.strip().lower() != "rel":
             continue
         value = value.strip()
+        if strict and value.startswith('"') and not (
+            len(value) >= 2 and value.endswith('"')
+        ):
+            raise ValueError("Invalid pagination link parameter")
         if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
             value = value[1:-1]
         values.extend(value.split())
@@ -69,14 +77,14 @@ def parse_next_link(link_header: str, *, strict: bool = False) -> str | None:
         return None
     next_url: str | None = None
     parsed_any = False
-    for part in _split_unquoted(link_header, ","):
+    for part in _split_unquoted(link_header, ",", strict=strict):
         match = _LINK_PART.fullmatch(part)
         if not match:
             if strict:
                 raise ValueError("Invalid pagination link")
             continue
         parsed_any = True
-        if "next" in _relation_values(match.group(2)):
+        if "next" in _relation_values(match.group(2), strict=strict):
             if next_url is not None:
                 raise ValueError("Multiple pagination next links")
             next_url = match.group(1)

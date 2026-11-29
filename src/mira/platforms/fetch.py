@@ -326,6 +326,7 @@ class GitLabRepoFetcher:
         read_timeout: float = 30.0,
         follow_redirects: bool = False,
         include_token: bool = True,
+        retry_budget: float | None = None,
     ) -> httpx.Response:
         service = self._http_service or current_http_service()
         if service is None:
@@ -338,6 +339,8 @@ class GitLabRepoFetcher:
                     params=params,
                     read_timeout=read_timeout,
                     follow_redirects=follow_redirects,
+                    include_token=include_token,
+                    retry_budget=retry_budget,
                 )
         return await service.request(
             url,
@@ -347,7 +350,11 @@ class GitLabRepoFetcher:
             params=params,
             timeout=read_timeout,
             follow_redirects=follow_redirects or None,
-            policy=HttpRetryPolicy(deadline_seconds=_retry_budget(read_timeout)),
+            policy=HttpRetryPolicy(
+                deadline_seconds=(
+                    retry_budget if retry_budget is not None else _retry_budget(read_timeout)
+                )
+            ),
         )
 
     @staticmethod
@@ -470,14 +477,21 @@ class GitLabRepoFetcher:
         url = f"{self._project(owner, repo)}/repository/archive.tar.gz"
         initial_url = url
         params: dict[str, Any] | None = {"sha": ref}
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _MAX_RETRY_BUDGET_SECONDS
         try:
             for _ in range(_MAX_ARCHIVE_REDIRECTS + 1):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    logger.warning("Tarball retry budget exhausted for %s/%s", owner, repo)
+                    return None
                 resp = await self._request(
                     "GET",
                     url,
                     params=params,
                     read_timeout=120.0,
                     include_token=_same_origin(url, initial_url),
+                    retry_budget=remaining,
                 )
                 if resp.status_code not in (301, 302, 303, 307, 308):
                     break
@@ -485,7 +499,15 @@ class GitLabRepoFetcher:
                 if not location:
                     logger.warning("Tarball redirect for %s/%s had no location", owner, repo)
                     return None
-                url = urljoin(url, location)
+                next_url = urljoin(url, location)
+                if not _same_origin(next_url, initial_url):
+                    logger.warning(
+                        "Tarball redirect outside the GitLab origin rejected for %s/%s",
+                        owner,
+                        repo,
+                    )
+                    return None
+                url = next_url
                 params = None
             else:
                 logger.warning("Tarball redirect limit exceeded for %s/%s", owner, repo)

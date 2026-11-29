@@ -153,7 +153,11 @@ _UNSUPPORTED = object()
 
 def _freeze_client_options(value: Any) -> Any:
     """Return a hashable representation of HTTPX client options, or ``_UNSUPPORTED``."""
-    if isinstance(value, Mapping):
+    if isinstance(value, httpx.QueryParams):
+        return ("queryparams", tuple(value.multi_items()))
+    if isinstance(value, httpx.Headers):
+        return ("headers", tuple(value.multi_items()))
+    if isinstance(value, dict):
         items: list[tuple[Any, Any]] = []
         for key, item in value.items():
             frozen = _freeze_client_options(item)
@@ -161,6 +165,9 @@ def _freeze_client_options(value: Any) -> Any:
                 return _UNSUPPORTED
             items.append((key, frozen))
         return ("dict", tuple(sorted(items, key=lambda pair: repr(pair[0]))))
+    if isinstance(value, Mapping):
+        # Arbitrary mappings may expose only the first value per key.
+        return _UNSUPPORTED
     if isinstance(value, (list, tuple)):
         items = []
         for item in value:
@@ -302,22 +309,7 @@ class HttpService:
             delay = min(delay, max(0.0, deadline - loop.time()))
             self._record_cooldown(cooldown_key, delay)
 
-        async def send_once() -> httpx.Response:
-            await self._wait_for_cooldown(cooldown_key, deadline, attempts=attempts, url=url)
-            # Client construction options are part of the cache key so a
-            # redirect-following client can never serve an ordinary request.
-            # Unsupported option values cannot be keyed; use a fresh client
-            # rather than guessing at equality.
-            options_key = _freeze_client_options(client_kwargs or {})
-            client: httpx.AsyncClient | None
-            if options_key is _UNSUPPORTED:
-                client = self._client_factory(**(client_kwargs or {}))
-            else:
-                client_key = (cooldown_key, options_key)
-                client = self._clients.get(client_key)
-                if client is None:
-                    client = self._client_factory(**(client_kwargs or {}))
-                    self._clients[client_key] = client
+        async def send_with_client(client: httpx.AsyncClient) -> httpx.Response:
             request_kwargs: dict[str, Any] = {"headers": request_headers}
             if content is not None:
                 request_kwargs["content"] = content
@@ -345,6 +337,26 @@ class HttpService:
             finally:
                 await response.aclose()
             return response
+
+        async def send_once() -> httpx.Response:
+            await self._wait_for_cooldown(cooldown_key, deadline, attempts=attempts, url=url)
+            # Client construction options are part of the cache key so a
+            # redirect-following client can never serve an ordinary request.
+            # Unsupported option values cannot be keyed; use a fresh client
+            # and close it for this attempt rather than guessing at equality.
+            options_key = _freeze_client_options(client_kwargs or {})
+            if options_key is _UNSUPPORTED:
+                client = self._client_factory(**(client_kwargs or {}))
+                try:
+                    return await send_with_client(client)
+                finally:
+                    await client.aclose()
+            client_key = (cooldown_key, options_key)
+            cached_client: httpx.AsyncClient | None = self._clients.get(client_key)
+            if cached_client is None:
+                cached_client = self._client_factory(**(client_kwargs or {}))
+                self._clients[client_key] = cached_client
+            return await send_with_client(cached_client)
 
         def should_retry(result: httpx.Response) -> bool:
             return _retryable_response(method, result)

@@ -499,6 +499,74 @@ async def test_service_accepts_mapping_and_object_client_options() -> None:
     await service.aclose()
 
 
+class _TrackingClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.closed = False
+        self.requests = 0
+
+    def build_request(self, method: str, url: str, **kwargs) -> httpx.Request:
+        return httpx.Request(method, url, **kwargs)
+
+    async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
+        self.requests += 1
+        if self.fail:
+            raise httpx.ConnectError("synthetic connect failure", request=request)
+        return httpx.Response(200, request=request)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_unpooled_client_is_closed_after_success() -> None:
+    client = _TrackingClient()
+    service = HttpService(client_factory=lambda **kwargs: client)
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
+    response = await service.request(
+        "https://api.example.test/v1/read",
+        policy=policy,
+        client_kwargs={"timeout": httpx.Timeout(5.0)},
+    )
+    assert response.status_code == 200
+    assert client.closed
+
+
+async def test_unpooled_client_is_closed_after_failure() -> None:
+    client = _TrackingClient(fail=True)
+    service = HttpService(client_factory=lambda **kwargs: client)
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
+    with pytest.raises(HttpRequestError):
+        await service.request(
+            "https://api.example.test/v1/read",
+            policy=policy,
+            client_kwargs={"timeout": httpx.Timeout(5.0)},
+        )
+    assert client.closed
+
+
+async def test_service_keys_multi_value_client_params_without_collapsing() -> None:
+    clients = 0
+
+    def factory(**kwargs):
+        nonlocal clients
+        clients += 1
+        return httpx.AsyncClient(transport=_transport(lambda request: httpx.Response(200)), **kwargs)
+
+    service = HttpService(client_factory=factory)
+    policy = HttpRetryPolicy(max_attempts=1, deadline_seconds=5)
+    params_a = httpx.QueryParams([("a", "1"), ("a", "2")])
+    params_b = httpx.QueryParams([("a", "1"), ("a", "3")])
+    for params in (params_a, params_b, params_a):
+        response = await service.request(
+            "https://api.example.test/v1/read",
+            policy=policy,
+            client_kwargs={"params": params},
+        )
+        assert response.status_code == 200
+    assert clients == 2
+    await service.aclose()
+
+
 async def test_service_does_not_follow_redirect_for_writes() -> None:
     attempts = 0
 

@@ -609,7 +609,74 @@ class TestGitLabFetchConfiguration:
         with _patch_gitlab_service(serve):
             result = await GitLabRepoFetcher("synthetic").repo_tarball("example", "app", "main")
         assert result == {"a.py": "x"}
-        assert budgets == [300.0]
+        assert len(budgets) == 1
+        assert budgets[0] <= 300.0
+
+    @pytest.mark.asyncio
+    async def test_archive_redirect_does_not_restart_retry_budget(self):
+        budgets: list[float] = []
+        blob = _make_targz("root", {"a.py": "x"})
+
+        async def serve(method, url, **kwargs):
+            budgets.append(kwargs["policy"].deadline_seconds)
+            if len(budgets) == 1:
+                return _resp(
+                    status=302,
+                    headers={"location": "https://gitlab.com/downloads/archive.tar.gz"},
+                )
+            response = _resp()
+            response.content = blob
+            return response
+
+        with _patch_gitlab_service(serve):
+            result = await GitLabRepoFetcher("synthetic").repo_tarball("example", "app", "main")
+
+        assert result == {"a.py": "x"}
+        assert len(budgets) == 2
+        assert budgets[0] <= 300.0
+        assert budgets[1] <= budgets[0]
+
+    @pytest.mark.asyncio
+    async def test_archive_cross_origin_redirect_without_service_is_rejected(self, monkeypatch):
+        requests: list[httpx.Request] = []
+
+        def serve(request):
+            requests.append(request)
+            return httpx.Response(
+                302,
+                headers={"location": "https://downloads.example/archive.tar.gz"},
+            )
+
+        client_type = httpx.AsyncClient
+        monkeypatch.setattr(
+            fetch.httpx,
+            "AsyncClient",
+            lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
+        )
+        fetcher = GitLabRepoFetcher("synthetic")
+        result = await fetcher.repo_tarball("example", "app", "main")
+
+        assert result is None
+        assert len(requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_request_fallback_scope_forwards_include_token(self, monkeypatch):
+        seen: list[str | None] = []
+
+        def serve(request):
+            seen.append(request.headers.get("private-token"))
+            return httpx.Response(200)
+
+        client_type = httpx.AsyncClient
+        monkeypatch.setattr(
+            fetch.httpx,
+            "AsyncClient",
+            lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
+        )
+        fetcher = GitLabRepoFetcher("synthetic")
+        await fetcher._request("GET", "https://gitlab.com/api/v4/projects/x", include_token=False)
+
+        assert seen == [None]
 
     @pytest.mark.asyncio
     async def test_archive_same_origin_explicit_default_port_keeps_token(self):
@@ -632,26 +699,22 @@ class TestGitLabFetchConfiguration:
         assert "private-token" in requests[1].headers
 
     @pytest.mark.asyncio
-    async def test_archive_cross_origin_redirect_drops_private_token(self):
+    async def test_archive_cross_origin_redirect_is_rejected(self):
         requests: list[httpx.Request] = []
-        blob = _make_targz("root", {"a.py": "x"})
 
         def serve(request):
             requests.append(request)
-            if len(requests) == 1:
-                return httpx.Response(
-                    302,
-                    headers={"location": "https://downloads.example/archive.tar.gz"},
-                )
-            assert request.url.host == "downloads.example"
-            return httpx.Response(200, content=blob)
+            return httpx.Response(
+                302,
+                headers={"location": "https://downloads.example/archive.tar.gz"},
+            )
 
         fetcher, _ = _gitlab_fetcher_with_transport(serve)
         result = await fetcher.repo_tarball("example", "app", "main")
 
-        assert result == {"a.py": "x"}
+        assert result is None
+        assert len(requests) == 1
         assert "private-token" in requests[0].headers
-        assert "private-token" not in requests[1].headers
 
 
 class TestGitLabTreePagination:
@@ -701,6 +764,28 @@ class TestGitLabTreePagination:
         link = (
             f'<{endpoint}?recursive=true&per_page=100&pagination=keyset&ref=main>; rel="prev", '
             "not-a-link"
+        )
+        requested = 0
+
+        async def serve(method, url, **kwargs):
+            nonlocal requested
+            requested += 1
+            if requested > 1:
+                pytest.fail("Followed a malformed pagination link")
+            return _resp([{"type": "blob", "path": "a.py"}], headers={"link": link})
+
+        with _patch_gitlab_service(serve), pytest.raises(IncompleteTreeError):
+            await GitLabRepoFetcher("synthetic", "https://gitlab.example.invalid/api/v4").repo_tree(
+                "example", "app", "main"
+            )
+        assert requested == 1
+
+    @pytest.mark.asyncio
+    async def test_rejects_unterminated_next_relation(self):
+        endpoint = "https://gitlab.example.invalid/api/v4/projects/example%2Fapp/repository/tree"
+        link = (
+            f'<{endpoint}?recursive=true&per_page=100&pagination=keyset&ref=main>; rel="prev"; '
+            f'title="broken, <{endpoint}?recursive=true&per_page=100&pagination=keyset&ref=main&page_token=next>; rel="next"'
         )
         requested = 0
 
