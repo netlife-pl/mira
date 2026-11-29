@@ -19,6 +19,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, ParamSpec, TypeVar, cast
 
 import httpx
@@ -40,15 +41,17 @@ _FALLBACK_MAX_SECONDS = 4.0
 _SAFE_METHODS = frozenset({"GET", "HEAD"})
 _RETRYABLE_TRANSPORT = (httpx.TransportError, ConnectionError, TimeoutError)
 
-# HTTP delta-seconds or an HTTP-date. Rejects Python-only forms ("1_000") and
-# trailing junk after a date, which the email parser would otherwise ignore.
+# HTTP delta-seconds or an HTTP-date. The numeric pattern rejects Python-only
+# forms ("1_000"), and the date patterns reject trailing junk, which the email
+# parser would otherwise ignore. The patterns match shape only; decoding is
+# locale-independent via email.utils.parsedate_to_datetime.
 _NUMERIC_DELAY = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_HTTP_DATE_FORMATS = (
-    "%a, %d %b %Y %H:%M:%S GMT",  # RFC 1123 / IMF-fixdate
-    "%a, %d %b %Y %H:%M:%S %z",  # same with a numeric offset
-    "%A, %d-%b-%y %H:%M:%S GMT",  # RFC 850
-    "%A, %d-%b-%y %H:%M:%S %z",
-    "%a %b %d %H:%M:%S %Y",  # asctime
+_HTTP_DATE_PATTERNS = (
+    re.compile(r"^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$"),
+    re.compile(r"^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$"),
+    re.compile(r"^[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT$"),
+    re.compile(r"^[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$"),
+    re.compile(r"^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$"),
 )
 
 P = ParamSpec("P")
@@ -60,15 +63,17 @@ def _utcnow() -> datetime:
 
 
 def _parse_http_date(text: str) -> datetime | None:
-    for fmt in _HTTP_DATE_FORMATS:
-        try:
-            target = datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=UTC)
-        return target
-    return None
+    if not any(pattern.match(text) for pattern in _HTTP_DATE_PATTERNS):
+        return None
+    try:
+        target = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if target is None:
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=UTC)
+    return target
 
 
 def parse_retry_after(value: str | None, *, now: datetime) -> float | None:
@@ -135,8 +140,12 @@ def _is_rate_limited_read(result: object) -> bool:
     """True only for a rate-limited read; writes are never replayed."""
     if getattr(result, "status_code", None) != 429:
         return False
-    method = getattr(getattr(result, "request", None), "method", "")
-    return str(method).upper() in _SAFE_METHODS
+    try:
+        request = result.request  # type: ignore[attr-defined]
+    except (AttributeError, RuntimeError):
+        # HTTPX raises RuntimeError when no request is attached.
+        return False
+    return str(getattr(request, "method", "")).upper() in _SAFE_METHODS
 
 
 def _final_response(retry_state: RetryCallState) -> httpx.Response:

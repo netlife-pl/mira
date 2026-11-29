@@ -101,14 +101,55 @@ async def test_head_retries() -> None:
     assert h.delays == [1]
 
 
-async def test_retry_after_http_date() -> None:
+@pytest.mark.parametrize("usegmt", [True, False], ids=["gmt", "numeric-offset"])
+async def test_retry_after_http_date(usegmt: bool) -> None:
     h = _Harness(now=lambda: FIXED_NOW)
-    target = format_datetime(FIXED_NOW + timedelta(seconds=5))
+    target = format_datetime(FIXED_NOW + timedelta(seconds=5), usegmt=usegmt)
     h.scripts = [_rate_limited(target), (200, {})]
 
     await h.run()
 
     assert h.delays == [5]
+
+
+def test_http_date_parsing_does_not_use_strptime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Locale independence: parsing must not go through locale-aware strptime."""
+    import mira.providers.retry as retry_mod
+
+    class _DatetimeWithoutStrptime:
+        @staticmethod
+        def strptime(*args: object, **kwargs: object) -> None:
+            raise AssertionError("strptime must not be used for HTTP dates")
+
+    monkeypatch.setattr(retry_mod, "datetime", _DatetimeWithoutStrptime)
+    assert parse_retry_after("Thu, 01 Jan 2026 12:00:05 GMT", now=FIXED_NOW) == 5
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    [
+        ("imf-fixdate", "Thu, 01 Jan 2026 12:00:05 GMT"),
+        ("numeric-offset", "Thu, 01 Jan 2026 12:00:05 +0000"),
+        ("rfc-850", "Thursday, 01-Jan-26 12:00:05 GMT"),
+        ("asctime", "Thu Jan  1 12:00:05 2026"),
+    ],
+)
+def test_supported_http_date_formats_are_honored(label: str, value: str) -> None:
+    assert parse_retry_after(value, now=FIXED_NOW) == 5, label
+
+
+def test_http_date_parsing_is_locale_independent() -> None:
+    import locale
+
+    previous = locale.setlocale(locale.LC_TIME)
+    try:
+        locale.setlocale(locale.LC_TIME, "fr_FR.UTF-8")
+    except locale.Error:
+        pytest.skip("fr_FR.UTF-8 locale is not available")
+    try:
+        assert parse_retry_after("Thu, 01 Jan 2026 12:00:05 GMT", now=FIXED_NOW) == 5
+    finally:
+        locale.setlocale(locale.LC_TIME, previous)
 
 
 @pytest.mark.parametrize(
@@ -165,13 +206,36 @@ async def test_invalid_retry_after_uses_fallback(header: str | None) -> None:
 
 async def test_exhaustion_returns_last_response() -> None:
     h = _Harness()
-    h.scripts = [_rate_limited("0"), _rate_limited("0"), _rate_limited("0")]
+    h.scripts = [
+        (429, {"Retry-After": "0", "X-Attempt": "1"}),
+        (429, {"Retry-After": "0", "X-Attempt": "2"}),
+        (429, {"Retry-After": "0", "X-Attempt": "3"}),
+    ]
 
     result = await h.run()
 
     assert result.status_code == 429
+    assert result.headers["X-Attempt"] == "3"
     assert len(h.sends) == 3
     assert h.delays == [0, 0]
+
+
+async def test_request_less_response_does_not_crash_retry_predicate() -> None:
+    """A 429 without an attached request must fall through, not raise."""
+
+    class _Client:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def request(self, method: str, url: str) -> httpx.Response:
+            self.calls += 1
+            return httpx.Response(429, headers={"Retry-After": "0"})
+
+    client = _Client()
+    result = await request_with_retry(client, "GET", "https://example.test/")  # type: ignore[arg-type]
+
+    assert result.status_code == 429
+    assert client.calls == 1
 
 
 async def test_over_budget_does_not_sleep_or_retry() -> None:
