@@ -74,21 +74,39 @@ def parse_retry_after(value: str | None, *, now: datetime) -> float | None:
     return seconds
 
 
-def _response_of(retry_state: RetryCallState) -> httpx.Response | None:
+def _last_result(retry_state: RetryCallState) -> Any | None:
     outcome = retry_state.outcome
     if outcome is None or outcome.failed:
         return None
-    result = outcome.result()
-    return result if isinstance(result, httpx.Response) else None
+    return outcome.result()
+
+
+def _header(result: object, name: str) -> str | None:
+    headers = getattr(result, "headers", None)
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if getter is not None:
+        value = getter(name)
+        if value is not None:
+            return value
+    # Plain mapping fallbacks (some transports/tests are not HTTPX headers).
+    keys = getattr(headers, "keys", None)
+    if keys is None:
+        return None
+    wanted = name.lower()
+    for key in keys():
+        if str(key).lower() == wanted:
+            return headers[key]
+    return None
 
 
 def _is_rate_limited_read(result: object) -> bool:
     """True only for a rate-limited read; writes are never replayed."""
-    if not isinstance(result, httpx.Response):
+    if getattr(result, "status_code", None) != 429:
         return False
-    request = result.request
-    method = request.method.upper() if request is not None else ""
-    return method in _SAFE_METHODS and result.status_code == 429
+    method = getattr(getattr(result, "request", None), "method", "")
+    return str(method).upper() in _SAFE_METHODS
 
 
 def _final_response(retry_state: RetryCallState) -> httpx.Response:
@@ -102,9 +120,9 @@ def _final_response(retry_state: RetryCallState) -> httpx.Response:
             raise exception
         raise RuntimeError("retry finished with an unknown failure")
     response = outcome.result()
-    if not isinstance(response, httpx.Response):
+    if response is None:
         raise RuntimeError("retry finished without a response")
-    return response
+    return cast(httpx.Response, response)
 
 
 class RetryAfterWait(wait_base):
@@ -129,9 +147,10 @@ class RetryAfterWait(wait_base):
         super().__init__()
 
     def proposed_delay(self, retry_state: RetryCallState) -> float:
-        response = _response_of(retry_state)
-        if isinstance(response, httpx.Response):
-            delay = parse_retry_after(response.headers.get("retry-after"), now=self._now())
+        result = _last_result(retry_state)
+        header = _header(result, "retry-after")
+        if header is not None:
+            delay = parse_retry_after(header, now=self._now())
             if delay is not None:
                 return delay
         return float(self._fallback(retry_state))
