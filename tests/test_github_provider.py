@@ -1966,40 +1966,61 @@ class TestGitHubRateLimitRetry:
     async def test_files_diff_retries_only_current_page(self):
         provider = GitHubProvider.__new__(GitHubProvider)
         provider._token_supplier = _async_constant("test-token")
-        sends: list[str] = []
+        attempts: dict[int, int] = {}
+        sends: list[tuple[str, int, int]] = []
+
+        page1 = [
+            {
+                "filename": f"p1/file_{i}.py",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-old\n+new",
+            }
+            for i in range(100)
+        ]
+        page2 = [
+            {
+                "filename": "p2/added.py",
+                "status": "added",
+                "patch": "@@ -0,0 +1,1 @@\n+new",
+            }
+        ]
 
         async def _mock_request(self, method, url, **kwargs):
-            sends.append(url)
             request = httpx.Request(method, url)
-            if len(sends) == 1:
+            if "/files" not in url:
+                sends.append(("diff", 0, 0))
                 return httpx.Response(406, text="", request=request)
-            if len(sends) == 2:
+            page = kwargs.get("params", {}).get("page", 1)
+            attempt = attempts.get(page, 0) + 1
+            attempts[page] = attempt
+            sends.append(("files", page, attempt))
+            if attempt == 1:
                 return httpx.Response(
                     429,
                     text="limited",
                     headers={"Retry-After": "0"},
                     request=request,
                 )
-            files = [
-                {
-                    "filename": "a.py",
-                    "status": "modified",
-                    "patch": "@@ -1 +1 @@\n-x\n+y",
-                },
-                {
-                    "filename": "b.py",
-                    "status": "modified",
-                    "patch": "@@ -1 +1 @@\n-q\n+r",
-                },
-            ]
-            return httpx.Response(200, json=files, request=request)
+            return httpx.Response(200, json=page1 if page == 1 else page2, request=request)
 
         with patch.object(httpx.AsyncClient, "request", _mock_request):
             result = await provider.get_pr_diff(_make_pr_info())
 
         parsed = parse_diff(result)
-        assert [f.path for f in parsed.files] == ["a.py", "b.py"]
-        assert len(sends) == 3
+        paths = [f.path for f in parsed.files]
+        assert len(paths) == 101
+        assert len(set(paths)) == 101
+        assert paths[:100] == [f"p1/file_{i}.py" for i in range(100)]
+        assert paths[-1] == "p2/added.py"
+        # Page 1 is fetched twice (429 then success), then page 2 twice; the
+        # completed first page is never replayed or duplicated.
+        assert sends == [
+            ("diff", 0, 0),
+            ("files", 1, 1),
+            ("files", 1, 2),
+            ("files", 2, 1),
+            ("files", 2, 2),
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["compare", "tree", "content", "history"])

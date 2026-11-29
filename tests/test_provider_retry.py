@@ -29,6 +29,7 @@ class _Harness:
         now: object | None = None,
         fallback: object | None = None,
         sleep: object | None = None,
+        elapsed: object | None = None,
     ) -> None:
         self.scripts: list[tuple[int, dict[str, str]]] = []
         self.sends: list[httpx.Request] = []
@@ -36,6 +37,7 @@ class _Harness:
         self._now = now
         self._fallback = fallback
         self._sleep = sleep if sleep is not None else self._record_sleep
+        self._elapsed = elapsed
         self.raise_in_send: Exception | None = None
 
     async def _record_sleep(self, seconds: float) -> None:
@@ -53,7 +55,12 @@ class _Harness:
         transport = httpx.MockTransport(self._handler)
         client = httpx.AsyncClient(transport=transport)
 
-        @retry_rate_limited(sleep=self._sleep, now=self._now, fallback=self._fallback)
+        @retry_rate_limited(
+            sleep=self._sleep,
+            now=self._now,
+            fallback=self._fallback,
+            elapsed=self._elapsed,
+        )
         async def _do() -> httpx.Response:
             return await client.request(method, url)
 
@@ -162,7 +169,14 @@ async def test_over_budget_does_not_sleep_or_retry() -> None:
 
 
 async def test_elapsed_plus_delay_exceeds_budget() -> None:
-    h = _Harness()
+    state = {"elapsed": 0.0}
+    h = _Harness(elapsed=lambda rs: state["elapsed"])
+
+    async def _sleep(seconds: float) -> None:
+        h.delays.append(seconds)
+        state["elapsed"] += seconds
+
+    h._sleep = _sleep  # type: ignore[assignment]
     h.scripts = [_rate_limited("29"), _rate_limited("2")]
 
     result = await h.run()
@@ -170,6 +184,35 @@ async def test_elapsed_plus_delay_exceeds_budget() -> None:
     assert result.status_code == 429
     assert len(h.sends) == 2
     assert h.delays == [29]
+
+
+async def test_slow_request_elapsed_stops_before_sleep() -> None:
+    state = {"elapsed": 0.0}
+    h = _Harness(elapsed=lambda rs: state["elapsed"])
+
+    async def _slow_handler(request: httpx.Request) -> httpx.Response:
+        h.sends.append(request)
+        state["elapsed"] += 29.0
+        return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+
+    h._handler = _slow_handler  # type: ignore[method-assign]
+
+    result = await h.run()
+
+    assert result.status_code == 429
+    assert len(h.sends) == 1
+    assert h.delays == []
+
+
+async def test_numeric_overflow_stops_instead_of_falling_back() -> None:
+    h = _Harness()
+    h.scripts = [(429, {"Retry-After": "9" * 400})]
+
+    result = await h.run()
+
+    assert result.status_code == 429
+    assert len(h.sends) == 1
+    assert h.delays == []
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
@@ -233,34 +276,55 @@ async def test_cancellation_propagates() -> None:
 
 
 async def test_retry_state_is_per_invocation() -> None:
+    """Two concurrent calls through one decorated wrapper stay isolated."""
     gate = asyncio.Event()
-    slow = _Harness()
-    slow.scripts = [_rate_limited("5"), (200, {})]
+    sends: list[str] = []
+    delays: list[float] = []
+    counts: dict[str, int] = {}
+    state = {"slow_active": False}
 
-    async def _blocking_sleep(seconds: float) -> None:
-        await gate.wait()
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        sends.append(path)
+        counts[path] = counts.get(path, 0) + 1
+        if path == "/slow" and counts[path] == 1:
+            state["slow_active"] = True
+            return httpx.Response(429, headers={"Retry-After": "5"}, request=request)
+        return httpx.Response(200, request=request)
 
-    slow._sleep = _blocking_sleep  # type: ignore[assignment]
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
 
-    fast = _Harness()
-    fast.scripts = [(200, {})]
+    async def _sleep(seconds: float) -> None:
+        delays.append(seconds)
+        if state["slow_active"]:
+            await gate.wait()
 
-    slow_task = asyncio.create_task(slow.run())
-    await asyncio.sleep(0)
-    fast_result = await fast.run()
+    @retry_rate_limited(sleep=_sleep)
+    async def _do(method: str, url: str) -> httpx.Response:
+        return await client.request(method, url)
 
-    assert fast_result.status_code == 200
-    assert len(fast.sends) == 1
-    assert slow_task.done() is False
+    try:
+        slow_task = asyncio.create_task(_do("GET", "https://example.test/slow"))
+        while not state["slow_active"] or not delays:
+            await asyncio.sleep(0)
 
-    gate.set()
-    slow_result = await slow_task
-    assert slow_result.status_code == 200
-    assert len(slow.sends) == 2
+        fast_result = await _do("GET", "https://example.test/fast")
+        assert fast_result.status_code == 200
+        assert slow_task.done() is False
+
+        gate.set()
+        slow_result = await slow_task
+        assert slow_result.status_code == 200
+        assert sends == ["/slow", "/fast", "/slow"]
+        assert delays == [5]
+    finally:
+        await client.aclose()
 
 
 def test_parse_retry_after_rejects_unbounded_values() -> None:
     now = FIXED_NOW
-    assert parse_retry_after("1e400", now=now) is None
     assert parse_retry_after("-0.5", now=now) is None
     assert parse_retry_after("Infinity", now=now) is None
+    # Numeric overflow is a valid (unbounded) server instruction: stop.
+    assert parse_retry_after("1e400", now=now) == float("inf")
+    assert parse_retry_after("9" * 400, now=now) == float("inf")

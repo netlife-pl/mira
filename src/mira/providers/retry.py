@@ -13,7 +13,9 @@ fallbacks stay exactly where they were.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -69,8 +71,14 @@ def parse_retry_after(value: str | None, *, now: datetime) -> float | None:
             return None
         return max(0.0, remaining)
 
-    if seconds != seconds or seconds in (float("inf"), float("-inf")) or seconds < 0:
+    if seconds != seconds or seconds < 0:
         return None
+    if math.isinf(seconds):
+        # A literal "inf"/"infinity" is malformed, but an all-digit value that
+        # overflows float is a valid unbounded instruction: stop, don't retry.
+        if text.lower() in {"inf", "+inf", "infinity", "+infinity"}:
+            return None
+        return float("inf")
     return seconds
 
 
@@ -146,7 +154,7 @@ class RetryAfterWait(wait_base):
         self._now = now or _utcnow
         super().__init__()
 
-    def proposed_delay(self, retry_state: RetryCallState) -> float:
+    def compute(self, retry_state: RetryCallState) -> float:
         result = _last_result(retry_state)
         header = _header(result, "retry-after")
         if header is not None:
@@ -156,7 +164,16 @@ class RetryAfterWait(wait_base):
         return float(self._fallback(retry_state))
 
     def __call__(self, retry_state: RetryCallState) -> float:
-        return self.proposed_delay(retry_state)
+        # Tenacity calls `stop` before `wait` on 8.2 and after it on 9.x. Cache
+        # the single computed delay on the per-invocation state so both use the
+        # same value (important when the fallback is randomized).
+        cached = getattr(retry_state, "proposed_sleep", None)
+        if isinstance(cached, tuple) and cached[0] == retry_state.attempt_number:
+            return float(cached[1])
+        delay = self.compute(retry_state)
+        with contextlib.suppress(AttributeError):
+            retry_state.proposed_sleep = (retry_state.attempt_number, delay)
+        return delay
 
 
 class _RetryBudgetStop(stop_base):
@@ -173,17 +190,26 @@ class _RetryBudgetStop(stop_base):
         max_attempts: int,
         budget_seconds: float,
         wait: RetryAfterWait,
+        elapsed: Callable[[RetryCallState], float] | None = None,
     ) -> None:
         self._max_attempts = max_attempts
         self._budget_seconds = budget_seconds
         self._wait = wait
+        self._elapsed = elapsed
         super().__init__()
+
+    def _elapsed_seconds(self, retry_state: RetryCallState) -> float:
+        if self._elapsed is not None:
+            return float(self._elapsed(retry_state))
+        value = retry_state.seconds_since_start
+        return 0.0 if value is None else float(value)
 
     def __call__(self, retry_state: RetryCallState) -> bool:
         if retry_state.attempt_number >= self._max_attempts:
             return True
-        proposed = self._wait.proposed_delay(retry_state)
-        return retry_state.idle_for + proposed > self._budget_seconds
+        # `wait` caches the delay on `retry_state`; this reads that same value.
+        proposed = self._wait(retry_state)
+        return self._elapsed_seconds(retry_state) + proposed > self._budget_seconds
 
 
 def retry_rate_limited(
@@ -191,8 +217,14 @@ def retry_rate_limited(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     now: Callable[[], datetime] | None = None,
     fallback: wait_base | None = None,
+    elapsed: Callable[[RetryCallState], float] | None = None,
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
-    """Build an async decorator retrying bounded GET/HEAD 429 responses."""
+    """Build an async decorator retrying bounded GET/HEAD 429 responses.
+
+    ``elapsed`` overrides how much wall time has passed since the invocation
+    began; production uses Tenacity's monotonic ``seconds_since_start``. It
+    exists so tests can simulate slow requests without real waiting.
+    """
 
     def decorator(fn: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         wait = RetryAfterWait(fallback=fallback, now=now)
@@ -202,6 +234,7 @@ def retry_rate_limited(
                 max_attempts=MAX_ATTEMPTS,
                 budget_seconds=RETRY_BUDGET_SECONDS,
                 wait=wait,
+                elapsed=elapsed,
             ),
             wait=wait,
             retry=retry_if_result(_is_rate_limited_read),
