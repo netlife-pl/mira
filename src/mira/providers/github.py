@@ -41,6 +41,7 @@ from mira.providers.formatting import (
 from mira.providers.formatting import (
     format_key_issues as _format_key_issues,
 )
+from mira.providers.retry import request_with_retry
 
 # Transient errors worth retrying — network issues and GitHub server errors.
 _RETRYABLE = (ConnectionError, TimeoutError, httpx.TransportError, GithubException)
@@ -290,7 +291,9 @@ class GitHubProvider(BaseProvider):
         @_retry_transient
         async def _fetch_diff() -> str:
             async with httpx.AsyncClient() as client:
-                resp = await client.get(diff_url, headers=headers, follow_redirects=True)
+                resp = await request_with_retry(
+                    client, "GET", diff_url, headers=headers, follow_redirects=True
+                )
                 if resp.status_code == 406:
                     # GitHub 406s once a PR diff exceeds its ~20,000-line cap.
                     # Fall back to per-file patches from the files API.
@@ -330,7 +333,9 @@ class GitHubProvider(BaseProvider):
         files: list[dict[str, Any]] = []
         page = 1
         while True:
-            resp = await client.get(
+            resp = await request_with_retry(
+                client,
+                "GET",
                 files_url,
                 headers=headers,
                 params={"per_page": 100, "page": page},
@@ -389,7 +394,9 @@ class GitHubProvider(BaseProvider):
         @_retry_transient
         async def _fetch() -> str:
             async with httpx.AsyncClient() as client:
-                resp = await client.get(url, headers=headers, follow_redirects=True)
+                resp = await request_with_retry(
+                    client, "GET", url, headers=headers, follow_redirects=True
+                )
                 resp.raise_for_status()
                 return resp.text
 
@@ -1075,7 +1082,9 @@ class GitHubProvider(BaseProvider):
         @_retry_transient
         async def _fetch() -> list[str]:
             async with httpx.AsyncClient() as client:
-                resp = await client.get(url, headers=headers, follow_redirects=True)
+                resp = await request_with_retry(
+                    client, "GET", url, headers=headers, follow_redirects=True
+                )
                 resp.raise_for_status()
                 data = resp.json()
             return [item["path"] for item in data.get("tree", []) if item.get("type") == "blob"]
@@ -1098,8 +1107,13 @@ class GitHubProvider(BaseProvider):
         @_retry_transient
         async def _fetch() -> str:
             async with httpx.AsyncClient() as client:
-                resp = await client.get(
-                    url, headers=headers, params={"ref": ref}, follow_redirects=True
+                resp = await request_with_retry(
+                    client,
+                    "GET",
+                    url,
+                    headers=headers,
+                    params={"ref": ref},
+                    follow_redirects=True,
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -1285,7 +1299,9 @@ class GitHubProvider(BaseProvider):
         ) -> tuple[str, list[FileHistoryEntry]]:
             async with sem:
                 try:
-                    resp = await client.get(
+                    resp = await request_with_retry(
+                        client,
+                        "GET",
                         base,
                         headers=headers,
                         params={"path": path, "per_page": max_per_file},
