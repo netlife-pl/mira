@@ -1,0 +1,266 @@
+"""Tests for the shared provider HTTP retry policy (mira.providers.retry)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+
+import httpx
+import pytest
+from tenacity import wait_fixed
+
+from mira.providers.retry import parse_retry_after, retry_rate_limited
+
+FIXED_NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+
+class _Harness:
+    """Drive one decorated request against scripted responses.
+
+    ``scripts`` are consumed in order; the last script repeats once the queue
+    is exhausted so an unexpected extra send still surfaces as a wrong status
+    instead of an IndexError.
+    """
+
+    def __init__(
+        self,
+        *,
+        now: object | None = None,
+        fallback: object | None = None,
+        sleep: object | None = None,
+    ) -> None:
+        self.scripts: list[tuple[int, dict[str, str]]] = []
+        self.sends: list[httpx.Request] = []
+        self.delays: list[float] = []
+        self._now = now
+        self._fallback = fallback
+        self._sleep = sleep if sleep is not None else self._record_sleep
+        self.raise_in_send: Exception | None = None
+
+    async def _record_sleep(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+    async def _handler(self, request: httpx.Request) -> httpx.Response:
+        self.sends.append(request)
+        if self.raise_in_send is not None:
+            raise self.raise_in_send
+        index = min(len(self.sends) - 1, len(self.scripts) - 1)
+        status, headers = self.scripts[index]
+        return httpx.Response(status, headers=headers, request=request)
+
+    async def run(self, method: str = "GET", url: str = "https://example.test/") -> httpx.Response:
+        transport = httpx.MockTransport(self._handler)
+        client = httpx.AsyncClient(transport=transport)
+
+        @retry_rate_limited(sleep=self._sleep, now=self._now, fallback=self._fallback)
+        async def _do() -> httpx.Response:
+            return await client.request(method, url)
+
+        try:
+            return await _do()
+        finally:
+            await client.aclose()
+
+
+def _rate_limited(header: str | None = None) -> tuple[int, dict[str, str]]:
+    headers = {} if header is None else {"Retry-After": header}
+    return 429, headers
+
+
+async def test_get_429_then_200() -> None:
+    h = _Harness()
+    h.scripts = [_rate_limited("2"), (200, {})]
+
+    result = await h.run()
+
+    assert result.status_code == 200
+    assert len(h.sends) == 2
+    assert h.delays == [2]
+
+
+async def test_head_retries() -> None:
+    h = _Harness()
+    h.scripts = [_rate_limited("1"), (200, {})]
+
+    result = await h.run(method="HEAD")
+
+    assert result.status_code == 200
+    assert [r.method for r in h.sends] == ["HEAD", "HEAD"]
+    assert h.delays == [1]
+
+
+async def test_retry_after_http_date() -> None:
+    h = _Harness(now=lambda: FIXED_NOW)
+    target = format_datetime(FIXED_NOW + timedelta(seconds=5))
+    h.scripts = [_rate_limited(target), (200, {})]
+
+    await h.run()
+
+    assert h.delays == [5]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (format_datetime(FIXED_NOW - timedelta(seconds=5)), 0),
+        ("0", 0),
+    ],
+)
+async def test_past_date_and_zero(header: str, expected: float) -> None:
+    h = _Harness(now=lambda: FIXED_NOW)
+    h.scripts = [_rate_limited(header), (200, {})]
+
+    await h.run()
+
+    assert h.delays == [expected]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        None,
+        "",
+        "   ",
+        "garbage",
+        "-1",
+        "nan",
+        "inf",
+        "Sun, 01 Jan 10000 00:00:00 GMT",
+    ],
+    ids=["missing", "empty", "spaces", "garbage", "negative", "nan", "inf", "bad-date"],
+)
+async def test_invalid_retry_after_uses_fallback(header: str | None) -> None:
+    h = _Harness(fallback=wait_fixed(1))
+    h.scripts = [_rate_limited(header), (200, {})]
+
+    await h.run()
+
+    assert h.delays == [1]
+
+
+async def test_exhaustion_returns_last_response() -> None:
+    h = _Harness()
+    h.scripts = [_rate_limited("0"), _rate_limited("0"), _rate_limited("0")]
+
+    result = await h.run()
+
+    assert result.status_code == 429
+    assert len(h.sends) == 3
+    assert h.delays == [0, 0]
+
+
+async def test_over_budget_does_not_sleep_or_retry() -> None:
+    h = _Harness()
+    h.scripts = [_rate_limited("31")]
+
+    result = await h.run()
+
+    assert result.status_code == 429
+    assert len(h.sends) == 1
+    assert h.delays == []
+
+
+async def test_elapsed_plus_delay_exceeds_budget() -> None:
+    h = _Harness()
+    h.scripts = [_rate_limited("29"), _rate_limited("2")]
+
+    result = await h.run()
+
+    assert result.status_code == 429
+    assert len(h.sends) == 2
+    assert h.delays == [29]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+async def test_write_methods_not_replayed(method: str) -> None:
+    h = _Harness()
+    h.scripts = [_rate_limited("0")]
+
+    result = await h.run(method=method)
+
+    assert result.status_code == 429
+    assert len(h.sends) == 1
+
+
+@pytest.mark.parametrize("status", [200, 403, 404, 406, 422, 500, 503])
+async def test_other_statuses_not_retried(status: int) -> None:
+    h = _Harness()
+    h.scripts = [(status, {})]
+
+    result = await h.run()
+
+    assert result.status_code == status
+    assert len(h.sends) == 1
+
+
+async def test_transport_error_unchanged() -> None:
+    h = _Harness()
+    h.raise_in_send = httpx.ConnectError("boom")
+
+    with pytest.raises(httpx.ConnectError):
+        await h.run()
+
+    assert len(h.sends) == 1
+    assert h.delays == []
+
+
+async def test_cancellation_propagates() -> None:
+    gate = asyncio.Event()
+
+    blocked_send = _Harness()
+    blocked_send.scripts = [_rate_limited("0")]
+    blocked_send.raise_in_send = asyncio.CancelledError()
+
+    blocked_sleep = _Harness()
+    blocked_sleep.scripts = [_rate_limited("5"), (200, {})]
+
+    async def _blocking_sleep(seconds: float) -> None:
+        blocked_sleep.delays.append(seconds)
+        await gate.wait()
+
+    blocked_sleep._sleep = _blocking_sleep  # type: ignore[assignment]
+
+    with pytest.raises(asyncio.CancelledError):
+        await blocked_send.run()
+
+    task = asyncio.create_task(blocked_sleep.run())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert blocked_sleep.delays == [5]
+
+
+async def test_retry_state_is_per_invocation() -> None:
+    gate = asyncio.Event()
+    slow = _Harness()
+    slow.scripts = [_rate_limited("5"), (200, {})]
+
+    async def _blocking_sleep(seconds: float) -> None:
+        await gate.wait()
+
+    slow._sleep = _blocking_sleep  # type: ignore[assignment]
+
+    fast = _Harness()
+    fast.scripts = [(200, {})]
+
+    slow_task = asyncio.create_task(slow.run())
+    await asyncio.sleep(0)
+    fast_result = await fast.run()
+
+    assert fast_result.status_code == 200
+    assert len(fast.sends) == 1
+    assert slow_task.done() is False
+
+    gate.set()
+    slow_result = await slow_task
+    assert slow_result.status_code == 200
+    assert len(slow.sends) == 2
+
+
+def test_parse_retry_after_rejects_unbounded_values() -> None:
+    now = FIXED_NOW
+    assert parse_retry_after("1e400", now=now) is None
+    assert parse_retry_after("-0.5", now=now) is None
+    assert parse_retry_after("Infinity", now=now) is None
