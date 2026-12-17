@@ -23,6 +23,12 @@ from mira.platforms import profiles
 logger = logging.getLogger(__name__)
 
 _MAX_TREE_PAGES = 1000
+# Request budget for walking a truncated GitHub tree subtree by subtree. This
+# counts API requests (about one per directory in the truncated region), not
+# 100-entry listing pages, so it is separate from ``_MAX_TREE_PAGES``. It matches
+# the baseline GitHub App installation quota of 5,000 REST requests per hour; a
+# larger walk would hit the rate limit anyway.
+_MAX_TREE_WALK_REQUESTS = 5000
 
 # Query parameters GitLab itself appends to keyset ``next`` links on the
 # repository tree endpoint. Any other parameter not present in the original
@@ -248,13 +254,14 @@ class GitHubRepoFetcher:
 
         Each directory is listed non-recursively; each of its subtrees is then
         fetched recursively by SHA and only descended into when that response is
-        itself truncated. Tree SHAs are immutable, so the result is one snapshot.
+        itself truncated. Tree SHAs are immutable, so the result is one snapshot. Requests are sent
+        serially, as GitHub recommends to avoid secondary rate limits.
         """
         requests = 1  # the truncated recursive request that brought us here
 
         async def get_tree(sha: str, recursive: bool) -> dict:
             nonlocal requests
-            if requests >= _MAX_TREE_PAGES:
+            if requests >= _MAX_TREE_WALK_REQUESTS:
                 raise IncompleteTreeError("Repository tree request limit exceeded")
             requests += 1
             url = f"{base}{sha}" + ("?recursive=1" if recursive else "")
