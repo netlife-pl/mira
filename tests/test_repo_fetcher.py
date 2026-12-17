@@ -1023,6 +1023,34 @@ class TestGitHubTruncatedTreeFallback:
         assert len(requests) == 4
 
     @pytest.mark.asyncio
+    async def test_logs_walk_cost(self, monkeypatch, caplog):
+        root, src = _sha(1), _sha(2)
+        _serve_github_trees(
+            monkeypatch,
+            {
+                ("main", True): {"sha": root, "truncated": True, "tree": []},
+                (root, False): {
+                    "sha": root,
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "a.py", "sha": _sha(3)},
+                        {"type": "tree", "path": "src", "sha": src},
+                    ],
+                },
+                (src, True): {
+                    "sha": src,
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "b.py"}],
+                },
+            },
+        )
+
+        with caplog.at_level("INFO", logger="mira.platforms.fetch"):
+            await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+
+        assert "Truncated tree for example/app: listed 2 files in 3 requests" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_walk_budget_is_independent_of_listing_page_limit(self, monkeypatch):
         root = _sha(1)
         subtrees = [_sha(100 + i) for i in range(3)]

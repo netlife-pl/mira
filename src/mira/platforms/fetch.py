@@ -241,14 +241,16 @@ class GitHubRepoFetcher:
             if isinstance(data, dict) and data.get("truncated") is True:
                 # GitHub caps recursive trees (~100k entries / 7 MB). Rebuild
                 # the listing from the pinned root tree, one subtree at a time.
-                return await self._walk_truncated_tree(client, base, _tree_sha(data))
+                return await self._walk_truncated_tree(
+                    client, base, _tree_sha(data), f"{owner}/{repo}"
+                )
         if not isinstance(data, dict) or data.get("truncated") is not False:
             raise IncompleteTreeError("Repository tree is incomplete")
         paths, _ = _tree_paths(data.get("tree"))
         return paths
 
     async def _walk_truncated_tree(
-        self, client: httpx.AsyncClient, base: str, root_sha: str
+        self, client: httpx.AsyncClient, base: str, root_sha: str, label: str
     ) -> list[str]:
         """List every file under ``root_sha`` without a truncated response.
 
@@ -297,6 +299,10 @@ class GitHubRepoFetcher:
                     raise IncompleteTreeError("Repository tree is incomplete")
                 sub_files, _ = _tree_paths(sub.get("tree"))
                 files.extend(sub_prefix + path for path in sub_files)
+        # Records the real request cost of walks, to judge _MAX_TREE_WALK_REQUESTS.
+        logger.info(
+            "Truncated tree for %s: listed %d files in %d requests", label, len(files), requests
+        )
         return files
 
     async def file_content(
