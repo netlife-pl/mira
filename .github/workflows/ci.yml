@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # `netlife` is the fork's integration branch; `main` tracks upstream.
+    branches: [main, netlife]
   pull_request:
-    branches: [main]
+    branches: [main, netlife]
 
 # Default-deny token permissions. Each job widens what it actually needs;
 # anything else (a malicious dep in CI, a compromised action) can't push
