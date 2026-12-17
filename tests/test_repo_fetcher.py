@@ -865,13 +865,251 @@ class TestEmptyRepo:
             await GitHubRepoFetcher("t").repo_tree("o", "r", "main")
 
 
-class TestGitHubTreeCompleteness:
+def _sha(n: int) -> str:
+    return f"{n:040x}"
+
+
+def _serve_github_trees(monkeypatch, trees):
+    """Serve ``GET .../git/trees/<ref>`` from ``trees[(ref, recursive)]``."""
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        ref = request.url.path.rsplit("/", 1)[1]
+        recursive = request.url.params.get("recursive") == "1"
+        key = (ref, recursive)
+        if key not in trees:
+            pytest.fail(f"Unexpected tree request {request.url}")
+        return httpx.Response(200, json=trees[key])
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        fetch.httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
+    )
+    return requests
+
+
+class TestGitHubTruncatedTreeFallback:
+    """GitHub truncates recursive trees past ~100k entries / 7 MB. The fetcher
+    then lists the pinned root non-recursively and fetches each subtree by SHA,
+    descending further wherever a subtree is itself truncated."""
+
     @pytest.mark.asyncio
-    async def test_rejects_truncated_tree(self):
-        partial = _resp({"tree": [{"type": "blob", "path": "a.py"}], "truncated": True})
-        with _patch_client([partial]), pytest.raises(IncompleteTreeError, match="incomplete"):
+    async def test_lists_truncated_tree_by_subtree(self, monkeypatch):
+        root, src, vendor, pkg = _sha(1), _sha(2), _sha(3), _sha(4)
+        requests = _serve_github_trees(
+            monkeypatch,
+            {
+                ("main", True): {
+                    "sha": root,
+                    "truncated": True,
+                    "tree": [{"type": "blob", "path": "README.md"}],
+                },
+                (root, False): {
+                    "sha": root,
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "README.md", "sha": _sha(10)},
+                        {"type": "tree", "path": "src", "sha": src},
+                        {"type": "tree", "path": "vendor", "sha": vendor},
+                        {"type": "commit", "path": "sub", "sha": _sha(11)},
+                    ],
+                },
+                (src, True): {
+                    "sha": src,
+                    "truncated": False,
+                    "tree": [
+                        {"type": "tree", "path": "lib"},
+                        {"type": "blob", "path": "lib/a.py"},
+                    ],
+                },
+                (vendor, True): {
+                    "sha": vendor,
+                    "truncated": True,
+                    "tree": [{"type": "blob", "path": "v.php"}],
+                },
+                (vendor, False): {
+                    "sha": vendor,
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "v.php", "sha": _sha(12)},
+                        {"type": "tree", "path": "pkg", "sha": pkg},
+                    ],
+                },
+                (pkg, True): {
+                    "sha": pkg,
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "p.php"}],
+                },
+            },
+        )
+
+        paths = await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+
+        assert sorted(paths) == [
+            "README.md",
+            "src/lib/a.py",
+            "vendor/pkg/p.php",
+            "vendor/v.php",
+        ]
+        # Only the first request uses the branch; every follow-up is pinned to a SHA.
+        assert [r.url.path.rsplit("/", 1)[1] for r in requests[1:]] == [
+            root,
+            src,
+            vendor,
+            vendor,
+            pkg,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("root_sha", [None, "", "main", "0" * 40, _sha(0xABC).upper()])
+    async def test_rejects_truncated_tree_without_pinned_root(self, monkeypatch, root_sha):
+        partial = {"truncated": True, "tree": [{"type": "blob", "path": "a.py"}]}
+        if root_sha is not None:
+            partial["sha"] = root_sha
+        _serve_github_trees(monkeypatch, {("main", True): partial})
+
+        with pytest.raises(IncompleteTreeError):
             await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "listing",
+        [
+            {"truncated": True, "tree": []},
+            {"truncated": False, "tree": [{"type": "tree", "path": "src"}]},
+            {"truncated": False, "tree": [{"type": "tree", "path": "src", "sha": "bad"}]},
+            {"truncated": False, "tree": [{"type": "tree", "path": "a/b", "sha": _sha(2)}]},
+            {"truncated": False, "tree": [{"type": "blob", "path": "a.py"}] * 2},
+        ],
+    )
+    async def test_rejects_unverifiable_root_listing(self, monkeypatch, listing):
+        root = _sha(1)
+        _serve_github_trees(
+            monkeypatch,
+            {
+                ("main", True): {"sha": root, "truncated": True, "tree": []},
+                (root, False): {"sha": root, **listing},
+                (_sha(2), True): {"sha": _sha(2), "truncated": False, "tree": []},
+            },
+        )
+
+        with pytest.raises(IncompleteTreeError):
+            await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+
+    @pytest.mark.asyncio
+    async def test_bounds_subtree_requests(self, monkeypatch):
+        root = _sha(1)
+        subtrees = [_sha(100 + i) for i in range(5)]
+        trees = {
+            ("main", True): {"sha": root, "truncated": True, "tree": []},
+            (root, False): {
+                "sha": root,
+                "truncated": False,
+                "tree": [
+                    {"type": "tree", "path": f"d{i}", "sha": sha} for i, sha in enumerate(subtrees)
+                ],
+            },
+        }
+        for sha in subtrees:
+            trees[sha, True] = {"sha": sha, "truncated": False, "tree": []}
+        requests = _serve_github_trees(monkeypatch, trees)
+        monkeypatch.setattr(fetch, "_MAX_TREE_WALK_REQUESTS", 4)
+
+        with pytest.raises(IncompleteTreeError, match="limit"):
+            await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+        assert len(requests) == 4
+
+    @pytest.mark.asyncio
+    async def test_logs_walk_cost(self, monkeypatch, caplog):
+        root, src = _sha(1), _sha(2)
+        _serve_github_trees(
+            monkeypatch,
+            {
+                ("main", True): {"sha": root, "truncated": True, "tree": []},
+                (root, False): {
+                    "sha": root,
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "a.py", "sha": _sha(3)},
+                        {"type": "tree", "path": "src", "sha": src},
+                    ],
+                },
+                (src, True): {
+                    "sha": src,
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "b.py"}],
+                },
+            },
+        )
+
+        with caplog.at_level("INFO", logger="mira.platforms.fetch"):
+            await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+
+        assert "Truncated tree for example/app: listed 2 files in 3 requests" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_walk_budget_is_independent_of_listing_page_limit(self, monkeypatch):
+        root = _sha(1)
+        subtrees = [_sha(100 + i) for i in range(3)]
+        trees = {
+            ("main", True): {"sha": root, "truncated": True, "tree": []},
+            (root, False): {
+                "sha": root,
+                "truncated": False,
+                "tree": [
+                    {"type": "tree", "path": f"d{i}", "sha": sha} for i, sha in enumerate(subtrees)
+                ],
+            },
+        }
+        for i, sha in enumerate(subtrees):
+            trees[sha, True] = {
+                "sha": sha,
+                "truncated": False,
+                "tree": [{"type": "blob", "path": f"f{i}.py"}],
+            }
+        requests = _serve_github_trees(monkeypatch, trees)
+        monkeypatch.setattr(fetch, "_MAX_TREE_PAGES", 2)
+
+        paths = await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+
+        assert sorted(paths) == ["d0/f0.py", "d1/f1.py", "d2/f2.py"]
+        assert len(requests) == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "subtree_body",
+        [
+            {"tree": [{"type": "blob", "path": "a.py"}]},
+            {"tree": [{"type": "blob", "path": "a.py"}], "truncated": None},
+            {"tree": [{"type": "blob", "path": "a.py"}], "truncated": "false"},
+            {"tree": [{"type": "blob", "path": "a.py"}], "truncated": 0},
+            [{"type": "blob", "path": "a.py"}],
+            {"tree": None, "truncated": False},
+        ],
+    )
+    async def test_rejects_unverifiable_subtree_response(self, monkeypatch, subtree_body):
+        root, src = _sha(1), _sha(2)
+        _serve_github_trees(
+            monkeypatch,
+            {
+                ("main", True): {"sha": root, "truncated": True, "tree": []},
+                (root, False): {
+                    "sha": root,
+                    "truncated": False,
+                    "tree": [{"type": "tree", "path": "src", "sha": src}],
+                },
+                (src, True): subtree_body,
+            },
+        )
+
+        with pytest.raises(IncompleteTreeError):
+            await GitHubRepoFetcher("synthetic").repo_tree("example", "app", "main")
+
+
+class TestGitHubTreeCompleteness:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "data",

@@ -23,6 +23,12 @@ from mira.platforms import profiles
 logger = logging.getLogger(__name__)
 
 _MAX_TREE_PAGES = 1000
+# Request budget for walking a truncated GitHub tree subtree by subtree. This
+# counts API requests (about one per directory in the truncated region), not
+# 100-entry listing pages, so it is separate from ``_MAX_TREE_PAGES``. It matches
+# the baseline GitHub App installation quota of 5,000 REST requests per hour; a
+# larger walk would hit the rate limit anyway.
+_MAX_TREE_WALK_REQUESTS = 5000
 
 # Query parameters GitLab itself appends to keyset ``next`` links on the
 # repository tree endpoint. Any other parameter not present in the original
@@ -112,6 +118,13 @@ def _branch_sha(data: object, *keys: str) -> str:
     if not isinstance(data, str) or not _COMMIT_HASH.fullmatch(data) or data == "0" * 40:
         raise IncompleteTreeError("Branch response did not identify an immutable snapshot")
     return data
+
+
+def _tree_sha(data: object) -> str:
+    sha = data.get("sha") if isinstance(data, dict) else None
+    if not isinstance(sha, str) or not _COMMIT_HASH.fullmatch(sha) or sha == "0" * 40:
+        raise IncompleteTreeError("Repository tree did not identify an immutable snapshot")
+    return sha
 
 
 class RepoFetcher(Protocol):
@@ -213,18 +226,84 @@ class GitHubRepoFetcher:
 
     async def repo_tree(self, owner: str, repo: str, branch: str) -> list[str]:
         tree_ref = self._snapshot_trees.get((owner, repo, branch), branch)
-        url = f"{self._api}/repos/{owner}/{repo}/git/trees/{quote(tree_ref, safe='')}?recursive=1"
+        base = f"{self._api}/repos/{owner}/{repo}/git/trees/"
         async with httpx.AsyncClient() as client:
-            resp = await client.get(url, headers=self._headers(), timeout=30)
+            resp = await client.get(
+                f"{base}{quote(tree_ref, safe='')}?recursive=1",
+                headers=self._headers(),
+                timeout=30,
+            )
             # GitHub returns 409 (and sometimes 404) for an empty repo.
             if resp.status_code in (404, 409):
                 raise EmptyRepoError(owner, repo)
             resp.raise_for_status()
             data = _tree_json(resp)
+            if isinstance(data, dict) and data.get("truncated") is True:
+                # GitHub caps recursive trees (~100k entries / 7 MB). Rebuild
+                # the listing from the pinned root tree, one subtree at a time.
+                return await self._walk_truncated_tree(
+                    client, base, _tree_sha(data), f"{owner}/{repo}"
+                )
         if not isinstance(data, dict) or data.get("truncated") is not False:
             raise IncompleteTreeError("Repository tree is incomplete")
         paths, _ = _tree_paths(data.get("tree"))
         return paths
+
+    async def _walk_truncated_tree(
+        self, client: httpx.AsyncClient, base: str, root_sha: str, label: str
+    ) -> list[str]:
+        """List every file under ``root_sha`` without a truncated response.
+
+        Each directory is listed non-recursively; each of its subtrees is then
+        fetched recursively by SHA and only descended into when that response is
+        itself truncated. Tree SHAs are immutable, so the result is one snapshot. Requests are sent
+        serially, as GitHub recommends to avoid secondary rate limits.
+        """
+        requests = 1  # the truncated recursive request that brought us here
+
+        async def get_tree(sha: str, recursive: bool) -> dict:
+            nonlocal requests
+            if requests >= _MAX_TREE_WALK_REQUESTS:
+                raise IncompleteTreeError("Repository tree request limit exceeded")
+            requests += 1
+            url = f"{base}{sha}" + ("?recursive=1" if recursive else "")
+            resp = await client.get(url, headers=self._headers(), timeout=30)
+            resp.raise_for_status()
+            data = _tree_json(resp)
+            if not isinstance(data, dict):
+                raise IncompleteTreeError("Invalid repository tree JSON")
+            return data
+
+        files: list[str] = []
+        pending: list[tuple[str, str]] = [("", root_sha)]
+        while pending:
+            prefix, sha = pending.pop()
+            listing = await get_tree(sha, recursive=False)
+            if listing.get("truncated") is not False:
+                raise IncompleteTreeError("Repository tree is incomplete")
+            entries = listing.get("tree")
+            level_files, _ = _tree_paths(entries)
+            files.extend(prefix + path for path in level_files)
+            for entry in entries:  # type: ignore[union-attr]  # validated above
+                if "/" in entry["path"]:
+                    raise IncompleteTreeError("Invalid repository tree entry")
+                if entry["type"] != "tree":
+                    continue
+                sub_prefix = f"{prefix}{entry['path']}/"
+                sub_sha = _tree_sha(entry)
+                sub = await get_tree(sub_sha, recursive=True)
+                if sub.get("truncated") is True:
+                    pending.append((sub_prefix, sub_sha))
+                    continue
+                if sub.get("truncated") is not False:
+                    raise IncompleteTreeError("Repository tree is incomplete")
+                sub_files, _ = _tree_paths(sub.get("tree"))
+                files.extend(sub_prefix + path for path in sub_files)
+        # Records the real request cost of walks, to judge _MAX_TREE_WALK_REQUESTS.
+        logger.info(
+            "Truncated tree for %s: listed %d files in %d requests", label, len(files), requests
+        )
+        return files
 
     async def file_content(
         self, owner: str, repo: str, path: str, ref: str, semaphore=None
