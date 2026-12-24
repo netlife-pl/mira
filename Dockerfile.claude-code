@@ -11,6 +11,8 @@ ARG CLAUDE_CODE_VERSION=2.1.352
 RUN npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
 FROM ${MIRA_IMAGE}
-# The package installs one native binary, which needs no Node at runtime.
+# claude.exe is not a Windows program: the npm package uses that file name on every
+# platform, and its install script puts the native Linux binary there. It needs no
+# Node at runtime.
 COPY --from=claude-code /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude
 RUN claude --version
