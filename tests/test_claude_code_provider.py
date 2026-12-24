@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from mira.config import LLMConfig
+from mira.config import LLMConfig, MiraConfig
+from mira.core.engine import ReviewEngine
+from mira.core.passes import agentic_review_loop
 from mira.exceptions import LLMError, NonRetriableLLMError
 from mira.llm import create_llm
 from mira.llm.claude_code import ClaudeCodeProvider
@@ -342,3 +344,42 @@ def test_indexing_does_not_request_omitted_temperature(name):
 
     llm = create_llm(LLMConfig(provider=name, indexing_temperature="omit"))
     assert _indexing_temperature_kwargs(llm) == {"temperature": 0.0}
+
+
+async def test_agentic_loop_reviews_once_without_offering_missing_tools(fake):
+    fake.reply(envelope(structured_output={"comments": [], "summary": "ok"}))
+    messages = [{"role": "system", "content": "Review code."}, *USER]
+    result = await agentic_review_loop(provider(fake), messages, executor=None)
+    assert json.loads(result.raw_arguments) == {"comments": [], "summary": "ok"}
+    [call] = fake.calls
+    assert call["system"] == "Review code."
+    assert call["stdin"] == "review this"
+
+
+async def test_agentic_loop_surfaces_the_plan_limit(fake):
+    fake.reply(envelope(is_error=True, api_error_status=429, result="limit"), exit_code=1)
+    with pytest.raises(NonRetriableLLMError) as err:
+        await agentic_review_loop(provider(fake), USER, executor=None)
+    assert err.value.code == "claude_code_usage_limit"
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text", ["You've hit your\nsession limit", "You've hit your session limit. " + "x" * 3000]
+)
+async def test_limit_text_is_recognised_in_long_or_wrapped_messages(fake, text):
+    fake.reply(envelope(is_error=True, result=text), exit_code=1)
+    with pytest.raises(NonRetriableLLMError) as err:
+        await provider(fake).complete(USER)
+    assert err.value.code == "claude_code_usage_limit"
+
+
+async def test_plan_limit_is_named_in_the_review_failure(fake):
+    fake.reply(envelope(is_error=True, api_error_status=429, result="limit"), exit_code=1)
+    config = MiraConfig()
+    config.review.walkthrough = False
+    config.review.security_pass = False
+    diff = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n"
+    result = await ReviewEngine(config=config, llm=provider(fake)).review_diff(diff)
+    [failure] = result.failed_chunks
+    assert "Claude subscription limit reached" in failure.reason

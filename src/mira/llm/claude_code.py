@@ -52,7 +52,7 @@ _SAFE_ENV_KEYS = frozenset(
 )
 
 _DEFAULT_SYSTEM_PROMPT = "Follow the user's instructions exactly."
-_USAGE_LIMIT_RE = re.compile(r"\bhit your\b.*\blimit\b|\busage limit\b", re.IGNORECASE)
+_USAGE_LIMIT_RE = re.compile(r"\bhit your\b.*\blimit\b|\busage limit\b", re.IGNORECASE | re.DOTALL)
 
 # One semaphore per event loop, shared by every provider instance: Mira builds a
 # provider per purpose, and the cap protects the host and the plan as a whole.
@@ -274,9 +274,11 @@ class ClaudeCodeProvider:
 
         detail = str(
             envelope.get("result") or envelope.get("errors") or envelope.get("subtype") or ""
-        )[-2000:]
+        )
         status = envelope.get("api_error_status")
-        if status == 429 or _USAGE_LIMIT_RE.search(detail):
+        limited = status == 429 or _USAGE_LIMIT_RE.search(detail)
+        detail = detail[-2000:]
+        if limited:
             raise NonRetriableLLMError("claude_code_usage_limit", detail=detail)
         if status in {401, 403} or envelope.get("api_error") == "no_credential":
             raise NonRetriableLLMError("claude_code_auth_failed", detail=detail)
