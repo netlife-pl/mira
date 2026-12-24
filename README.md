@@ -215,8 +215,17 @@ llm:
   claude_code_max_concurrency: 2    # optional; simultaneous Claude Code processes
 ```
 
-The official Mira image includes a pinned Claude Code. Models saved in the
-dashboard override `mira.yaml`, so re-select them there after switching provider.
+The Mira image does not include Claude Code. Add a pinned version on top of it
+with `Dockerfile.claude-code`, then run the resulting image:
+
+```bash
+docker build -t mira:base .
+docker build -f Dockerfile.claude-code --build-arg MIRA_IMAGE=mira:base -t mira:claude-code .
+```
+
+Outside Docker, install Claude Code so that `claude` is on Mira's `PATH`, or set
+`llm.claude_code_command`. Models saved in the dashboard override `mira.yaml`,
+so re-select them there after switching provider.
 
 Each call runs `claude -p` in an empty temporary workspace with all built-in
 tools, MCP servers and settings files disabled. The child process gets a minimal

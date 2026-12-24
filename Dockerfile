@@ -1,11 +1,10 @@
 # ── Stage 1: build the React UI ───────────────────────────────────
 FROM node:20-slim AS ui-builder
 ARG CODEX_VERSION=0.145.0
-ARG CLAUDE_CODE_VERSION=2.1.352
 WORKDIR /ui
 COPY ui/mira/package.json ui/mira/package-lock.json ./
 RUN npm ci --no-audit --no-fund
-RUN npm install --global --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+RUN npm install --global --no-audit --no-fund "@openai/codex@${CODEX_VERSION}"
 COPY ui/mira/ ./
 RUN npm run build
 
@@ -24,9 +23,6 @@ RUN pip install --no-cache-dir "/app[serve,bedrock]"
 COPY --from=ui-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=ui-builder /usr/local/lib/node_modules/@openai/codex /usr/local/lib/node_modules/@openai/codex
 RUN ln -s /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex
-
-# Claude Code (optional claude-code backend) installs as one native binary.
-COPY --from=ui-builder /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude
 
 # Pull the built UI in from stage 1. webhooks.create_app() picks this up
 # automatically and serves it at / with SPA fallback.
